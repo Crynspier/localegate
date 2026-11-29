@@ -1,17 +1,17 @@
 {
   "package_name": "localegate_research_validation_1.0_evaluation_package",
-  "created_at_utc": "2026-11-29T19:32:04.536898+00:00",
-  "project_version": "0.1.0",
+  "created_at_utc": "2026-11-29T19:42:38.449319+00:00",
+  "project_version": "0.1.1",
   "git_provenance": {
-    "git_commit_sha": "9dfefebe75a499695bce274cf05ca8ce4a4032e1",
-    "git_working_tree_clean": false
+    "git_commit_sha": "aa0b0d2c75cabde5ccf9eb1cfd4e9a651dd16d77",
+    "git_working_tree_clean": true
   },
   "packaging_environment": {
     "os_platform": "Windows-11-10.0.26300-SP0",
     "python_version": "3.12.15",
     "sqlite_version": "3.53.1",
-    "python_lockfile_sha256": "612055600c4d0ebbb25a563cdf3bea85b02510e85a945e64632edfb7e56b3263",
-    "frontend_lockfile_sha256": "50a3e193d393a286f3cfd04c90fe4405c8d8bab8fdc497705d71c803780af211"
+    "python_lockfile_sha256": "2d0a4714baf9b00a898e3655932b28939eb0599be5754bc33bfd8bd91b64a9f4",
+    "frontend_lockfile_sha256": "b9fa57ff69c06aea2367978ce153f361d2cea78f6e4a115bd3f570cf01aad722"
   },
   "evaluation_environment": {
     "source_artifact": "artifacts/evaluations/eval_adversarial_20261104T105609Z_2a101b/environment.json",
@@ -51,7 +51,7 @@
     {
       "path": "README.md",
       "size_bytes": 31805,
-      "sha256": "b5dbb9f9882ba73d8643ac17c7b4d6b88b8780f70dbd02534ccbf03ef6b0b9b4"
+      "sha256": "28c8e0c99d1c3e97637054dba9e6ed95b209bd1400d8fd716f389b17dcecd1d0"
     },
     {
       "path": "SECURITY.md",
@@ -671,12 +671,12 @@
     {
       "path": "docs/api-reference.md",
       "size_bytes": 4854,
-      "sha256": "6583e49c1679c1bc40f2a7045edfaaae32929535429eed68a6eac62484084f71"
+      "sha256": "ae58a203653ae90a7a9a002a65240bb26107d2b36c8427733bf77c5c74912818"
     },
     {
       "path": "docs/architecture.md",
       "size_bytes": 4082,
-      "sha256": "7c0dde3936593cc8798a0e19f1bfb253b3ecb3334f93f921e074ca8dd3cca8ea"
+      "sha256": "e6ae1249d8746fd208764cc1a44b710500f53dbe652b9c3a2f91460f35205c1b"
     },
     {
       "path": "docs/concurrency-stress-report.md",
@@ -715,8 +715,8 @@
     },
     {
       "path": "docs/research-report.md",
-      "size_bytes": 15557,
-      "sha256": "179f2112a7dd01388d074e79c3ecac9917231901e5a4e69a0eb077981f6b8c74"
+      "size_bytes": 15602,
+      "sha256": "799999efabf13b3831b2f5a4d1713bdf68e967fea325fdeaaf0c349ba7a0530e"
     },
     {
       "path": "docs/threat-model.md",
@@ -731,7 +731,7 @@
     {
       "path": "pyproject.toml",
       "size_bytes": 2350,
-      "sha256": "97d22668ae65673939d5a9e116bef7fdbf620463d5a927494caef424e8c3b316"
+      "sha256": "211231500043573814c496eaa3f4fbbfbe1f4240127afb364a503b48b1875a47"
     },
     {
       "path": "scripts/package_evaluation_release.py",
@@ -766,7 +766,7 @@
     {
       "path": "src/locale_gate/__init__.py",
       "size_bytes": 151,
-      "sha256": "7d63184afc70d00838e0d8fad1c382f9fafebb899916657e34d1dfa640ca811e"
+      "sha256": "ffecaafddb02cfb825060d4720ed75b6771040e9abdc37b1c9d47b87917f98e8"
     },
     {
       "path": "src/locale_gate/agent/__init__.py",
@@ -1016,7 +1016,7 @@
     {
       "path": "tests/unit/test_coverage_and_cli.py",
       "size_bytes": 21468,
-      "sha256": "7bafbdf890ce04e938ea344445924caa6a1a4674f44439c84f52dd4f59668b51"
+      "sha256": "98d4485b735e5f6da7907518c10b10bee77e81842ce8e4040dc49173260dfdf3"
     },
     {
       "path": "tests/unit/test_dataset_isolation_and_baseline_e.py",
@@ -1046,7 +1046,7 @@
     {
       "path": "uv.lock",
       "size_bytes": 198567,
-      "sha256": "612055600c4d0ebbb25a563cdf3bea85b02510e85a945e64632edfb7e56b3263"
+      "sha256": "2d0a4714baf9b00a898e3655932b28939eb0599be5754bc33bfd8bd91b64a9f4"
     },
     {
       "path": "web/eslint.config.js",
@@ -1061,12 +1061,12 @@
     {
       "path": "web/package-lock.json",
       "size_bytes": 163372,
-      "sha256": "50a3e193d393a286f3cfd04c90fe4405c8d8bab8fdc497705d71c803780af211"
+      "sha256": "b9fa57ff69c06aea2367978ce153f361d2cea78f6e4a115bd3f570cf01aad722"
     },
     {
       "path": "web/package.json",
       "size_bytes": 865,
-      "sha256": "9a255efda297142826cf128da1c635f8f77a3b79481b67401a2f0d58c3b5093b"
+      "sha256": "45398b4208ca930e84d75f6fc1e0beddc55372f4a51f63bac0ba54d2f731542c"
     },
     {
       "path": "web/src/App.tsx",
@@ -1096,7 +1096,7 @@
     {
       "path": "web/tests/App.test.tsx",
       "size_bytes": 14894,
-      "sha256": "aa7aa7397a5888b8a6ce495014a17a259f71fdd8c5a77a026a1b4847892b72f0"
+      "sha256": "64588b2a1acc6574e0e4145be463ec8481adb5dd5667ef3fad7b729274683e37"
     },
     {
       "path": "web/tests/setup.ts",
