@@ -149,6 +149,9 @@ def test_confirmation_concurrency_atomic_single_use(tmp_path: Path) -> None:
             except Exception as exc:
                 errors.append(exc)
 
+    assert len(errors) == 0, f"Unexpected errors during threaded concurrency test: {errors}"
+    assert len(results) == 10
+
     # Exactly 1 execution was the initial execution (not a replay)
     initial_executions = [r for r in results if r.get("is_replay") is False]
     assert len(initial_executions) == 1, (
@@ -247,6 +250,9 @@ def test_multiprocess_confirmation_concurrency(tmp_path: Path, worker_count: int
                 results.append(fut.result())
             except Exception as exc:
                 errors.append(exc)
+
+    assert len(errors) == 0, f"Unexpected errors during multiprocess concurrency test: {errors}"
+    assert len(results) == worker_count
 
     # Exactly 1 execution was the initial execution (not a replay)
     initial_executions = [r for r in results if r.get("is_replay") is False]
@@ -373,14 +379,15 @@ def test_multiprocess_barrier_synchronized_concurrency(tmp_path: Path, worker_co
     )
     store.record_gate_decision(pending_result, locale="hr-HR", timezone_name="Europe/Zagreb")
 
-    # Manager barrier shared across all independent worker processes
-    manager = multiprocessing.Manager()
-    barrier = manager.Barrier(worker_count)
-
     results: list[dict[str, object]] = []
     errors: list[Exception] = []
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as executor:
+    # Manager barrier shared across all independent worker processes
+    with (
+        multiprocessing.Manager() as manager,
+        concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as executor,
+    ):
+        barrier = manager.Barrier(worker_count)
         futures = [
             executor.submit(
                 _mp_barrier_confirm_worker, db_file.as_posix(), proposal_id, digest, token, barrier

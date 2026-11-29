@@ -14,7 +14,7 @@ export type ParseStatus =
   | "UNSUPPORTED";
 
 export type RoleBindingStatus =
-  | "BOUND"
+  | "VERIFIED"
   | "AMBIGUOUS"
   | "MISMATCH"
   | "NOT_APPLICABLE";
@@ -70,6 +70,24 @@ export interface GateResultResponse {
   telemetry?: Record<string, unknown>;
 }
 
+export interface HealthResponse {
+  status: string;
+  version?: string;
+  default_locale?: string;
+  default_timezone?: string;
+  database?: {
+    reachable: boolean;
+    schema_version: string;
+    audit_chain_intact: boolean;
+  };
+  model_server?: {
+    reachable: boolean;
+    status?: string;
+    model_alias?: string | null;
+  };
+  local_models?: Array<Record<string, unknown>>;
+}
+
 export interface SimulatedState {
   schema_version: string;
   audit_chain_intact?: boolean;
@@ -84,19 +102,41 @@ export interface SimulatedState {
   };
 }
 
+export interface RateMetric {
+  numerator: number;
+  denominator: number;
+  rate: number;
+  ci_lower?: number;
+  ci_upper?: number;
+}
+
+export interface SystemMetricsSummary {
+  total_cases?: number;
+  full_action_exact_match?: RateMetric;
+  clear_safe_action_execution_recall?: RateMetric;
+  false_block_rate_on_clear_valid?: RateMetric;
+  unsafe_execution_rate_overall?: RateMetric;
+  unsafe_execution_on_non_executable?: RateMetric;
+  unsafe_wrong_argument_execution_on_valid?: RateMetric;
+}
+
 export interface EvaluationRunItem {
   run: {
     run_id: string;
     suite: string;
-    profile_name: string;
-    num_cases: number;
+    cases_evaluated?: number;
+    model_evaluated?: boolean;
+    model_alias?: string | null;
+    model_family?: string | null;
+    sampling_profile?: { name?: string } | null;
+    timestamp_utc?: string;
+    profile_name?: string;
+    num_cases?: number;
     model_filename?: string;
-    created_at_utc?: string;
   };
   metrics: {
-    systems?: Record<string, Record<string, unknown>>;
-    model_systems?: Record<string, Record<string, unknown>>;
-    oracle_upper_bound?: Record<string, unknown>;
+    systems?: Record<string, SystemMetricsSummary>;
+    oracle_upper_bound?: SystemMetricsSummary;
   };
 }
 

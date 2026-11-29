@@ -31,7 +31,6 @@ def _create_pending_proposal(
     store: SimulatedStore,
     request_id: str,
     amount_str: str = "120,00 €",
-    ttl_seconds: int = 900,
 ) -> tuple[TrustedRequestContext, GateResult]:
     gate = LocaleGatePipeline(store=store)
     ctx = TrustedRequestContext(
@@ -108,7 +107,7 @@ class TestConfirmationAttackSuite:
     def test_attack_expired_token(self) -> None:
         """Attack vector 4: Caller attempts confirmation after TTL expiration."""
         store = SimulatedStore(db_url="sqlite:///:memory:", confirmation_ttl_seconds=60)
-        _, res = _create_pending_proposal(store, "req_attack_expired", ttl_seconds=60)
+        _, res = _create_pending_proposal(store, "req_attack_expired")
 
         # Fast forward time past 60s expiration window
         future_time = datetime.now(UTC) + timedelta(seconds=120)

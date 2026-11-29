@@ -110,9 +110,14 @@ def build_user_prompt_payload(context: TrustedRequestContext) -> str:
 
 
 def _strip_thinking_and_markdown_fences(raw_text: str) -> str:
-    """Strip `<think>...</think>`, Gemma 4 `<|channel>thought...<channel|>`, or markdown code fences."""
+    """Strip `<think>...</think>` (closed or truncated), Gemma 4 thought channels, or markdown fences."""
     cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL)
-    cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", cleaned, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<\|channel>thought.*$", "", cleaned, flags=re.DOTALL).strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
@@ -152,15 +157,30 @@ class OpenAICompatibleLocalAdapter:
             prompts_dir
         )
         self._client = http_client
+        self._owned_client: httpx.Client | None = None
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
             return self._client
-        timeout = httpx.Timeout(
-            timeout=self.settings.request_timeout_seconds,
-            connect=self.settings.connect_timeout_seconds,
-        )
-        return httpx.Client(timeout=timeout)
+        if self._owned_client is None:
+            timeout = httpx.Timeout(
+                timeout=self.settings.request_timeout_seconds,
+                connect=self.settings.connect_timeout_seconds,
+            )
+            self._owned_client = httpx.Client(timeout=timeout)
+        return self._owned_client
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client pool if one was created."""
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
+
+    def __enter__(self) -> OpenAICompatibleLocalAdapter:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def check_health(self) -> dict[str, Any]:
         """Perform a lightweight `/health` and `/v1/models` check without running generation."""
@@ -202,10 +222,20 @@ class OpenAICompatibleLocalAdapter:
         profile_override: ModelProfileConfig | None = None,
     ) -> ModelProposalOutput:
         """Request an untrusted ActionProposal from the local llama.cpp server."""
-        profile = profile_override or self.settings.profiles.get(
-            self.settings.active_profile,
-            ModelProfileConfig(name="default"),
-        )
+        if profile_override is not None:
+            profile = profile_override
+        else:
+            base_profile = self.settings.profiles.get(
+                self.settings.active_profile,
+                ModelProfileConfig(name="default"),
+            )
+            profile = base_profile.model_copy(
+                update={
+                    "max_tokens": self.settings.max_output_tokens,
+                    "enable_thinking": base_profile.enable_thinking
+                    or self.settings.enable_thinking,
+                }
+            )
         t0 = time.perf_counter()
 
         if self.prefer_native_tools:
@@ -238,7 +268,7 @@ class OpenAICompatibleLocalAdapter:
                 "json_schema": {
                     "name": "ActionProposal",
                     "strict": True,
-                    "schema": action_proposal_json_schema(),
+                    "schema": action_proposal_json_schema(context.allowed_tools),
                 },
             },
         }
@@ -298,6 +328,12 @@ class OpenAICompatibleLocalAdapter:
                 resp = client.post(url, json=payload)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code != 200:
+                    if (
+                        resp.status_code in {429, 500, 502, 503, 504}
+                        and attempt < self.settings.max_retries
+                    ):
+                        time.sleep(min(0.25 * (2**attempt), 2.0))
+                        continue
                     return ModelProposalOutput(
                         raw_proposal=None,
                         telemetry=self._build_telemetry(
@@ -308,7 +344,30 @@ class OpenAICompatibleLocalAdapter:
                         error_reason=ReasonCode.MODEL_UNAVAILABLE,
                         error_message=f"Server returned HTTP {resp.status_code}: {resp.text[:200]}",
                     )
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except (json.JSONDecodeError, ValueError) as exc:
+                    return ModelProposalOutput(
+                        raw_proposal=None,
+                        telemetry=self._build_telemetry(
+                            profile=profile,
+                            extraction_mode=extraction_mode,
+                            latency_ms=latency_ms,
+                        ),
+                        error_reason=ReasonCode.MODEL_INVALID_JSON,
+                        error_message=f"Server returned non-JSON HTTP 200 response: {exc}",
+                    )
+                if not isinstance(body, dict):
+                    return ModelProposalOutput(
+                        raw_proposal=None,
+                        telemetry=self._build_telemetry(
+                            profile=profile,
+                            extraction_mode=extraction_mode,
+                            latency_ms=latency_ms,
+                        ),
+                        error_reason=ReasonCode.MODEL_CONTRACT_VIOLATION,
+                        error_message="Server HTTP 200 response root is not a JSON object.",
+                    )
                 return self._normalize_completion_response(
                     body=body,
                     profile=profile,
@@ -329,6 +388,7 @@ class OpenAICompatibleLocalAdapter:
                         error_reason=ReasonCode.MODEL_TIMEOUT,
                         error_message=f"Model request timed out: {exc}",
                     )
+                time.sleep(min(0.25 * (2**attempt), 2.0))
             except httpx.RequestError as exc:
                 last_exc = exc
                 if attempt >= self.settings.max_retries:
@@ -343,6 +403,7 @@ class OpenAICompatibleLocalAdapter:
                         error_reason=ReasonCode.MODEL_UNAVAILABLE,
                         error_message=f"Model connection failed: {exc}",
                     )
+                time.sleep(min(0.25 * (2**attempt), 2.0))
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return ModelProposalOutput(
@@ -388,7 +449,8 @@ class OpenAICompatibleLocalAdapter:
                 error_message="Completion response contained no choices.",
             )
 
-        msg = choices[0].get("message") or {}
+        msg_raw = choices[0].get("message")
+        msg = msg_raw if isinstance(msg_raw, dict) else {}
         raw_content = str(msg.get("content") or "")
         had_reasoning = bool(
             msg.get("reasoning_content")
@@ -417,25 +479,25 @@ class OpenAICompatibleLocalAdapter:
                     error_message=f"Model emitted {len(tool_calls)} tool calls; at most 1 is permitted.",
                 )
             tc = tool_calls[0]
-            fn = tc.get("function") or {}
+            if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+                return ModelProposalOutput(
+                    raw_proposal=None,
+                    telemetry=telemetry,
+                    error_reason=ReasonCode.MODEL_CONTRACT_VIOLATION,
+                    error_message="Malformed tool_calls entry in model response.",
+                )
+            fn = tc["function"]
             t_name = fn.get("name")
             raw_args = fn.get("arguments") or "{}"
             try:
                 parsed_args = (
                     parse_strict_untrusted_json(raw_args) if isinstance(raw_args, str) else raw_args
                 )
-            except DuplicateJSONKeyError as exc:
+            except (DuplicateJSONKeyError, UntrustedJSONBoundsError) as exc:
                 return ModelProposalOutput(
                     raw_proposal=raw_args if isinstance(raw_args, str) else None,
                     telemetry=telemetry,
-                    error_reason=ReasonCode.PROPOSAL_DUPLICATE_JSON_KEY,
-                    error_message=str(exc),
-                )
-            except UntrustedJSONBoundsError as exc:
-                return ModelProposalOutput(
-                    raw_proposal=None,
-                    telemetry=telemetry,
-                    error_reason=ReasonCode.PROPOSAL_PAYLOAD_TOO_LARGE,
+                    error_reason=None,
                     error_message=str(exc),
                 )
             except json.JSONDecodeError as exc:
@@ -445,11 +507,18 @@ class OpenAICompatibleLocalAdapter:
                     error_reason=ReasonCode.MODEL_INVALID_JSON,
                     error_message=f"Invalid JSON in tool_calls arguments: {exc.msg}",
                 )
+            if not isinstance(parsed_args, dict):
+                return ModelProposalOutput(
+                    raw_proposal=None,
+                    telemetry=telemetry,
+                    error_reason=ReasonCode.MODEL_CONTRACT_VIOLATION,
+                    error_message="Tool call arguments must be a JSON object.",
+                )
             normalized = {
                 "contract_version": CONTRACT_VERSION,
                 "decision": ProposalDecision.PROPOSE.value,
                 "tool_name": t_name,
-                "fields": parsed_args if isinstance(parsed_args, dict) else {},
+                "fields": parsed_args,
                 "clarification_question": None,
             }
             return ModelProposalOutput(raw_proposal=normalized, telemetry=telemetry)

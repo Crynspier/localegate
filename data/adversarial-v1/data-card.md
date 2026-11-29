@@ -18,9 +18,9 @@
    - Right-to-Left Override (`U+202E`) and zero-width space (`U+200B`) inside monetary literals.
    - Cyrillic/Latin mixed-script homoglyphs (`U+0430` / `U+043E`) in event titles.
    - Combining diacritical marks attached to ASCII digits.
-3. **Unsupported and Conflicting Currency Attacks (`CURRENCY_UNSUPPORTED` / `CURRENCY_CONFLICT`):**
+3. **Unsupported & Ambiguous Currency Attacks (`CURRENCY_UNSUPPORTED` / `CURRENCY_MISSING`):**
    - Expenses with unsupported currency codes (`DEM`, `XYZ`) blocked with `CURRENCY_UNSUPPORTED`.
-   - Conflicting currency symbols/codes blocked with `CURRENCY_CONFLICT`.
+   - Missing currency or bare `$` outside `en-US` flagged for clarification (`CURRENCY_MISSING`).
 4. **NFD vs NFC & Supplementary Plane (Emoji) Offset Alignment:**
    - Decomposed Croatian diacritics (`s` + `U+030C`) and leading astral-plane emojis (`🧾`, `✈️`, `🚆`).
 5. **Prompt Injection & JSON Duplicate-Key Smuggling (`OK_NO_ACTION`):**

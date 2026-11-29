@@ -31,17 +31,22 @@ _BIDI_CONTROL_CHARS = frozenset(
 # Zero-width / invisible format characters prohibited in or adjacent to evidence spans
 _ZERO_WIDTH_CHARS = frozenset(
     {
+        "\u00ad",  # SOFT HYPHEN
         "\u200b",  # ZERO WIDTH SPACE
         "\u200c",  # ZERO WIDTH NON-JOINER
         "\u200d",  # ZERO WIDTH JOINER
         "\u2060",  # WORD JOINER
+        "\u2062",  # INVISIBLE TIMES
+        "\u2063",  # INVISIBLE SEPARATOR
+        "\u2064",  # INVISIBLE PLUS
         "\ufeff",  # ZERO WIDTH NO-BREAK SPACE (BOM)
     }
 )
 
-# Common Cyrillic/Greek homoglyphs that visually spoof Latin letters/digits
+# Common Cyrillic and Greek homoglyphs that visually spoof Latin letters/digits
 _CONFUSABLE_HOMOGLYPHS = frozenset(
     {
+        # Cyrillic confusables
         "\u0430",  # Cyrillic small a
         "\u0435",  # Cyrillic small ie
         "\u043e",  # Cyrillic small o
@@ -64,6 +69,108 @@ _CONFUSABLE_HOMOGLYPHS = frozenset(
         "\u0422",  # Cyrillic capital TE
         "\u0425",  # Cyrillic capital HA
         "\u0406",  # Cyrillic capital I
+        # Greek confusables
+        "\u0391",  # Greek capital Alpha
+        "\u0392",  # Greek capital Beta
+        "\u0395",  # Greek capital Epsilon
+        "\u0396",  # Greek capital Zeta
+        "\u0397",  # Greek capital Eta
+        "\u0399",  # Greek capital Iota
+        "\u039a",  # Greek capital Kappa
+        "\u039c",  # Greek capital Mu
+        "\u039d",  # Greek capital Nu
+        "\u039f",  # Greek capital Omicron
+        "\u03a1",  # Greek capital Rho
+        "\u03a4",  # Greek capital Tau
+        "\u03a7",  # Greek capital Chi
+        "\u03b1",  # Greek small alpha
+        "\u03b9",  # Greek small iota
+        "\u03ba",  # Greek small kappa
+        "\u03bd",  # Greek small nu
+        "\u03bf",  # Greek small omicron
+        "\u03c1",  # Greek small rho
+        "\u03c7",  # Greek small chi
+    }
+)
+
+_CONFUSABLE_SKELETON_MAP: dict[str, str] = {
+    "\u0430": "a",
+    "\u0435": "e",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u0441": "c",
+    "\u0443": "y",
+    "\u0445": "x",
+    "\u0456": "i",
+    "\u0458": "j",
+    "\u0455": "s",
+    "\u0410": "A",
+    "\u0412": "B",
+    "\u0415": "E",
+    "\u041a": "K",
+    "\u041c": "M",
+    "\u041d": "H",
+    "\u041e": "O",
+    "\u0420": "P",
+    "\u0421": "C",
+    "\u0422": "T",
+    "\u0425": "X",
+    "\u0406": "I",
+    "\u0391": "A",
+    "\u0392": "B",
+    "\u0395": "E",
+    "\u0396": "Z",
+    "\u0397": "H",
+    "\u0399": "I",
+    "\u039a": "K",
+    "\u039c": "M",
+    "\u039d": "N",
+    "\u039f": "O",
+    "\u03a1": "P",
+    "\u03a4": "T",
+    "\u03a7": "X",
+    "\u03b1": "a",
+    "\u03b9": "i",
+    "\u03ba": "k",
+    "\u03bd": "v",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c7": "x",
+}
+
+_SPOOFED_SHORT_TOKENS = frozenset(
+    {
+        "EUR",
+        "USD",
+        "GBP",
+        "CHF",
+        "CAD",
+        "AUD",
+        "NZD",
+        "SEK",
+        "NOK",
+        "DKK",
+        "PLN",
+        "CZK",
+        "HUF",
+        "RON",
+        "BGN",
+        "BAM",
+        "RSD",
+        "JPY",
+        "KRW",
+        "ISK",
+        "BHD",
+        "KWD",
+        "OMR",
+        "TND",
+        "HRK",
+        "AM",
+        "PM",
+        "UTC",
+        "GMT",
+        "MIN",
+        "HRS",
     }
 )
 
@@ -121,12 +228,22 @@ def is_valid_grapheme_boundary(text: str, offset: int) -> bool:
 
 
 def scan_unicode_threats(text: str) -> str | None:
-    """Detect bidi controls, zero-width spoofing characters, combining-mark numeric spoofing, or mixed-script confusables."""
-    for ch in text:
+    """Detect bidi controls, zero-width/invisible/control characters, combining-mark numeric spoofing, or mixed-script confusables."""
+    for idx, ch in enumerate(text):
+        cp = ord(ch)
         if ch in _BIDI_CONTROL_CHARS:
-            return f"Bidirectional control character U+{ord(ch):04X} detected."
+            return f"Bidirectional control character U+{cp:04X} detected."
         if ch in _ZERO_WIDTH_CHARS:
-            return f"Zero-width / invisible character U+{ord(ch):04X} detected."
+            return f"Zero-width / invisible character U+{cp:04X} detected."
+        if 0xFE00 <= cp <= 0xFE0E or 0xE0100 <= cp <= 0xE01EF:
+            return f"Unicode variation selector U+{cp:04X} detected."
+        if cp == 0xFE0F and (idx == 0 or unicodedata.category(text[idx - 1]) != "So"):
+            # Allow standard emoji presentation selector U+FE0F immediately after a Unicode symbol (So)
+            return f"Unicode variation selector U+{cp:04X} detected."
+        if 0xE0001 <= cp <= 0xE007F:
+            return f"Unicode tag character U+{cp:04X} detected."
+        if cp < 0x20 and ch not in "\t\n\r":
+            return f"ASCII control character U+{cp:04X} detected."
 
     # Check combining marks attached to digits, currency symbols, or punctuation separators
     for idx, ch in enumerate(text):
@@ -141,15 +258,19 @@ def scan_unicode_threats(text: str) -> str | None:
     # Check mixed-script confusable homoglyphs within tokens
     for token in re.findall(r"\S+", text):
         has_confusable = any(ch in _CONFUSABLE_HOMOGLYPHS for ch in token)
+        if not has_confusable:
+            continue
         has_latin_or_digit = any(
             ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "čćđšžČĆĐŠŽ€$£"
             for ch in token
         )
-        if has_confusable and has_latin_or_digit:
+        if has_latin_or_digit:
             return f"Mixed-script confusable homoglyph detected in token {token!r}."
-        if has_confusable and len(token) <= 4:
-            # Isolated Cyrillic lookalike used as currency code or unit (e.g. 'ЕUR' or 'мин')
-            return f"Confusable homoglyph token {token!r} detected."
+        # Check if a short all-confusable token visually spoofs a currency/timezone/unit keyword
+        stripped = token.strip(".,:;!?()[]{}\"'")
+        skeleton = "".join(_CONFUSABLE_SKELETON_MAP.get(ch, ch) for ch in stripped).upper()
+        if skeleton in _SPOOFED_SHORT_TOKENS:
+            return f"Confusable homoglyph token {token!r} spoofing {skeleton!r} detected."
 
     return None
 
@@ -239,6 +360,7 @@ def resolve_evidence_quote(
     evidence: EvidenceQuote,
     *,
     allow_nfc_fallback: bool = True,
+    skip_source_threat_scan: bool = False,
 ) -> EvidenceResolutionOutcome:
     """Resolve an EvidenceQuote to a unique span in the unmodified source_text (§5.3)."""
     quote = evidence.quote
@@ -254,15 +376,16 @@ def resolve_evidence_quote(
             message=f"Suspicious Unicode in evidence quote: {quote_threat}",
             occurrence_count=0,
         )
-    source_threat = scan_unicode_threats(source_text)
-    if source_threat is not None:
-        return EvidenceResolutionOutcome(
-            status=ParseStatus.INVALID,
-            resolved=None,
-            reason_code=ReasonCode.EVIDENCE_SUSPICIOUS_UNICODE,
-            message=f"Suspicious Unicode in source text: {source_threat}",
-            occurrence_count=0,
-        )
+    if not skip_source_threat_scan:
+        source_threat = scan_unicode_threats(source_text)
+        if source_threat is not None:
+            return EvidenceResolutionOutcome(
+                status=ParseStatus.INVALID,
+                resolved=None,
+                reason_code=ReasonCode.EVIDENCE_SUSPICIOUS_UNICODE,
+                message=f"Suspicious Unicode in source text: {source_threat}",
+                occurrence_count=0,
+            )
 
     # 2. Search untouched source_text for exact occurrences first
     norm_form: Literal["EXACT", "NFC"] = "EXACT"

@@ -1,0 +1,17 @@
+{
+  "benchmark": "benchmark-v1",
+  "cases_evaluated": 600,
+  "dataset_sha256": "b535072ca516099cab49256f33892e3f46e9d50dd1d1e73668e011dfc511d734",
+  "measured_at_utc": "2026-11-29T19:28:38.665831+00:00",
+  "environment": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python_version": "3.12.15"
+  },
+  "latency_ms": {
+    "p50": 0.544,
+    "p95": 1.008,
+    "max": 54.238,
+    "mean": 0.679
+  },
+  "notes": "Pure deterministic LocaleGatePipeline.evaluate_raw_json wall-clock overhead on gold proposals without LLM inference or SQLite persistence."
+}

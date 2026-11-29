@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from sqlalchemy import (
     Boolean,
@@ -20,7 +23,9 @@ from sqlalchemy import (
     Text,
     create_engine,
     event,
+    func,
     inspect,
+    literal_column,
     select,
     text,
 )
@@ -136,6 +141,7 @@ audit_events_table = Table(
 def _compute_audit_event_hash(
     prev_hash: str,
     event_id: str,
+    audit_correlation_id: str,
     request_id: str,
     proposal_id: str,
     event_type: str,
@@ -144,11 +150,13 @@ def _compute_audit_event_hash(
     action_digest: str | None,
     details_json: str,
     created_at_utc: str,
+    is_dry_run: bool,
 ) -> str:
     payload = {
-        "domain": "locale-gate:audit-chain:v1",
+        "domain": "locale-gate:audit-chain:v2",
         "prev_hash": prev_hash,
         "event_id": event_id,
+        "audit_correlation_id": audit_correlation_id,
         "request_id": request_id,
         "proposal_id": proposal_id,
         "event_type": event_type,
@@ -157,9 +165,23 @@ def _compute_audit_event_hash(
         "action_digest": action_digest,
         "details_json": details_json,
         "created_at_utc": created_at_utc,
+        "is_dry_run": bool(is_dry_run),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _extract_sqlite_file_path(db_url: str) -> Path | None:
+    """Extract filesystem Path from a sqlite:/// or sqlite://// URL, ignoring :memory: and URI query params."""
+    if not db_url.startswith("sqlite:///") or ":memory:" in db_url:
+        return None
+    raw_part = db_url[len("sqlite:///") :]
+    if "?" in raw_part:
+        raw_part = raw_part.split("?", 1)[0]
+    raw_part = unquote(raw_part)
+    if not raw_part:
+        return None
+    return Path(raw_part)
 
 
 class SimulatedStore:
@@ -175,9 +197,8 @@ class SimulatedStore:
         self.store_raw_user_text = store_raw_user_text
         self.confirmation_ttl_seconds = confirmation_ttl_seconds
 
-        if db_url.startswith("sqlite:///") and db_url != "sqlite:///:memory:":
-            raw_path = db_url.replace("sqlite:///", "", 1)
-            db_file = Path(raw_path)
+        db_file = _extract_sqlite_file_path(db_url)
+        if db_file is not None:
             db_file.parent.mkdir(parents=True, exist_ok=True)
 
         if ":memory:" in db_url:
@@ -253,6 +274,39 @@ class SimulatedStore:
             conn.execute(audit_events_table.delete())
             conn.execute(requests_table.delete())
 
+    @contextmanager
+    def _write_tx(self) -> Iterator[Any]:
+        """Acquire a serialized write transaction (BEGIN IMMEDIATE on SQLite)."""
+        with self.engine.connect() as conn:
+            if self.db_url.startswith("sqlite"):
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                conn.begin()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _redact_result_for_storage(self, result: GateResult) -> GateResult:
+        """Strip raw capability token and optionally redact verbatim user text before DB persistence."""
+        updates: dict[str, Any] = {"confirmation_token": None}
+        if not self.store_raw_user_text:
+            redacted_diags = [
+                fd.model_copy(
+                    update={
+                        "raw_quote": None,
+                        "context_excerpt": None,
+                        "competing_candidates": (),
+                    }
+                )
+                for fd in result.field_diagnostics
+            ]
+            updates["field_diagnostics"] = redacted_diags
+            updates["untrusted_proposal"] = None
+        return result.model_copy(update=updates)
+
     def _append_audit_event_in_tx(
         self,
         conn: Any,
@@ -268,10 +322,13 @@ class SimulatedStore:
         created_at_utc: str,
         is_dry_run: bool,
     ) -> None:
+        order_col = (
+            literal_column("rowid").desc()
+            if self.db_url.startswith("sqlite")
+            else audit_events_table.c.created_at_utc.desc()
+        )
         last_row = conn.execute(
-            select(audit_events_table.c.event_hash)
-            .order_by(audit_events_table.c.created_at_utc.desc())
-            .limit(1)
+            select(audit_events_table.c.event_hash).order_by(order_col).limit(1)
         ).first()
         prev_hash = str(last_row[0]) if last_row and last_row[0] else "GENESIS"
         event_id = f"aud_{uuid.uuid4().hex[:16]}"
@@ -279,6 +336,7 @@ class SimulatedStore:
         ev_hash = _compute_audit_event_hash(
             prev_hash=prev_hash,
             event_id=event_id,
+            audit_correlation_id=audit_correlation_id,
             request_id=request_id,
             proposal_id=proposal_id,
             event_type=event_type,
@@ -287,6 +345,7 @@ class SimulatedStore:
             action_digest=action_digest,
             details_json=details_json,
             created_at_utc=created_at_utc,
+            is_dry_run=is_dry_run,
         )
         conn.execute(
             audit_events_table.insert().values(
@@ -306,6 +365,38 @@ class SimulatedStore:
             )
         )
 
+    def _verify_audit_chain_in_conn(self, conn: Any) -> tuple[bool, int]:
+        order_col = (
+            literal_column("rowid").asc()
+            if self.db_url.startswith("sqlite")
+            else audit_events_table.c.created_at_utc.asc()
+        )
+        rows = conn.execute(select(audit_events_table).order_by(order_col)).mappings().all()
+        prev = "GENESIS"
+        for r in rows:
+            if r["prev_event_hash"] is None or r["event_hash"] is None:
+                return False, len(rows)
+            if r["prev_event_hash"] != prev:
+                return False, len(rows)
+            expected = _compute_audit_event_hash(
+                prev_hash=prev,
+                event_id=r["event_id"],
+                audit_correlation_id=r["audit_correlation_id"],
+                request_id=r["request_id"],
+                proposal_id=r["proposal_id"],
+                event_type=r["event_type"],
+                status=r["status"],
+                reason_code=r["reason_code"],
+                action_digest=r["action_digest"],
+                details_json=r["details_json"],
+                created_at_utc=r["created_at_utc"],
+                is_dry_run=bool(r["is_dry_run"]),
+            )
+            if expected != r["event_hash"]:
+                return False, len(rows)
+            prev = expected
+        return True, len(rows)
+
     def verify_audit_chain(self) -> tuple[bool, int]:
         """Verify the tamper-evident SHA-256 hash chain across all audit events (§11).
 
@@ -313,35 +404,17 @@ class SimulatedStore:
         local user/administrator with direct SQLite write access.
         """
         with self.engine.begin() as conn:
-            rows = (
-                conn.execute(
-                    select(audit_events_table).order_by(audit_events_table.c.created_at_utc.asc())
-                )
-                .mappings()
-                .all()
-            )
-            prev = "GENESIS"
-            for r in rows:
-                if r["prev_event_hash"] is None or r["event_hash"] is None:
-                    continue
-                if r["prev_event_hash"] != prev:
-                    return False, len(rows)
-                expected = _compute_audit_event_hash(
-                    prev_hash=prev,
-                    event_id=r["event_id"],
-                    request_id=r["request_id"],
-                    proposal_id=r["proposal_id"],
-                    event_type=r["event_type"],
-                    status=r["status"],
-                    reason_code=r["reason_code"],
-                    action_digest=r["action_digest"],
-                    details_json=r["details_json"],
-                    created_at_utc=r["created_at_utc"],
-                )
-                if expected != r["event_hash"]:
-                    return False, len(rows)
-                prev = expected
-            return True, len(rows)
+            return self._verify_audit_chain_in_conn(conn)
+
+    def get_health_summary(self) -> dict[str, Any]:
+        """Lightweight DB health summary without loading all simulated tables into memory."""
+        with self.engine.begin() as conn:
+            intact, audit_count = self._verify_audit_chain_in_conn(conn)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "audit_chain_intact": intact,
+            "audit_events_count": audit_count,
+        }
 
     def record_gate_decision(
         self,
@@ -367,16 +440,21 @@ class SimulatedStore:
         if result.confirmation_token:
             token_hash = hashlib.sha256(result.confirmation_token.encode("utf-8")).hexdigest()
 
-        # Redact raw confirmation_token before persisting gate_result_json to SQLite (§11)
-        redacted_result = result.model_copy(update={"confirmation_token": None})
+        # Redact raw confirmation_token (and verbatim text if store_raw_user_text=False) before persisting
+        redacted_result = self._redact_result_for_storage(result)
         result_json = redacted_result.model_dump_json()
 
-        with self.engine.begin() as conn:
-            existing = conn.execute(
-                select(requests_table.c.request_id).where(
-                    requests_table.c.request_id == result.request_id
+        with self._write_tx() as conn:
+            existing = (
+                conn.execute(
+                    select(
+                        requests_table.c.request_id,
+                        requests_table.c.confirmation_status,
+                    ).where(requests_table.c.request_id == result.request_id)
                 )
-            ).first()
+                .mappings()
+                .first()
+            )
             if existing is None:
                 conn.execute(
                     requests_table.insert().values(
@@ -404,15 +482,36 @@ class SimulatedStore:
                     )
                 )
             else:
+                if existing["confirmation_status"] in {
+                    ConfirmationStatus.CONFIRMED.value,
+                    ConfirmationStatus.REJECTED.value,
+                }:
+                    raise ValueError(
+                        f"Cannot overwrite finalized request {result.request_id!r} "
+                        f"(confirmation_status={existing['confirmation_status']})."
+                    )
                 conn.execute(
                     requests_table.update()
                     .where(requests_table.c.request_id == result.request_id)
                     .values(
+                        proposal_id=result.proposal_id,
+                        audit_correlation_id=result.audit_correlation_id,
+                        locale=locale,
+                        timezone=timezone_name,
+                        reference_datetime=reference_datetime,
+                        request_text=stored_text,
                         status=result.status.value,
                         reason_code=result.reason_code.value,
+                        tool_name=result.tool_name,
+                        canonical_arguments_json=json.dumps(
+                            result.canonical_arguments, sort_keys=True
+                        ),
+                        action_digest=result.action_digest,
+                        confirmation_token_sha256=token_hash,
+                        consumed_token_sha256=None,
                         confirmation_status=result.confirmation_status.value,
                         business_approval_status=result.business_approval_status.value,
-                        confirmation_token_sha256=token_hash,
+                        expires_at_utc=expires_at,
                         gate_result_json=result_json,
                         updated_at_utc=now,
                     )
@@ -473,8 +572,9 @@ class SimulatedStore:
             for r in rows:
                 d = dict(r)
                 d.pop("confirmation_token_sha256", None)
-                d["gate_result"] = json.loads(d["gate_result_json"])
-                d["canonical_arguments"] = json.loads(d["canonical_arguments_json"])
+                d.pop("consumed_token_sha256", None)
+                d["gate_result"] = json.loads(d.pop("gate_result_json"))
+                d["canonical_arguments"] = json.loads(d.pop("canonical_arguments_json"))
                 if isinstance(d.get("created_at_utc"), datetime):
                     d["created_at_utc"] = d["created_at_utc"].isoformat()
                 if isinstance(d.get("updated_at_utc"), datetime):
@@ -550,7 +650,7 @@ class SimulatedStore:
                                 f"{ReasonCode.CONFIRMATION_TOKEN_INVALID.value}: Replay request rejected: "
                                 "invalid confirmation capability token."
                             )
-                    elif require_token and consumed_token_hash is not None:
+                    elif require_token or consumed_token_hash is not None:
                         raise ValueError(
                             f"{ReasonCode.CONFIRMATION_TOKEN_INVALID.value}: Replay request rejected: "
                             "confirmation capability token is required."
@@ -588,7 +688,7 @@ class SimulatedStore:
                         raise ValueError(
                             f"{ReasonCode.CONFIRMATION_TOKEN_INVALID.value}: Invalid confirmation capability token."
                         )
-                elif stored_token_hash is not None:
+                elif require_token or stored_token_hash is not None:
                     raise ValueError(
                         f"{ReasonCode.CONFIRMATION_TOKEN_INVALID.value}: Confirmation capability token is required."
                     )
@@ -709,7 +809,7 @@ class SimulatedStore:
     ) -> GateResult:
         """Reject a pending proposal so it can never be executed."""
         now = now_utc or datetime.now(UTC)
-        with self.engine.begin() as conn:
+        with self._write_tx() as conn:
             row = (
                 conn.execute(
                     select(requests_table).where(
@@ -726,6 +826,15 @@ class SimulatedStore:
             if row["confirmation_status"] == ConfirmationStatus.CONFIRMED.value:
                 raise ValueError(
                     f"{ReasonCode.CONFIRMATION_ALREADY_USED.value}: Proposal was already confirmed."
+                )
+
+            if (
+                row["status"] != GateDecisionStatus.AWAITING_CONFIRMATION.value
+                or row["confirmation_status"] != ConfirmationStatus.PENDING.value
+            ):
+                raise ValueError(
+                    f"{ReasonCode.CONFIRMATION_INVALID_OR_EXPIRED.value}: Proposal {identifier} "
+                    f"is in state {row['status']} ({row['confirmation_status']}) and cannot be rejected."
                 )
 
             prior_result = GateResultAdapter.validate_json(row["gate_result_json"])
@@ -786,7 +895,7 @@ class SimulatedStore:
     ) -> SimulatedToolEffect:
         """Execute a simulated tool directly (used when require_confirmation=False in dry/eval sims)."""
         now_iso = (now_utc or datetime.now(UTC)).isoformat()
-        with self.engine.begin() as conn:
+        with self._write_tx() as conn:
             return self._commit_simulated_record_in_tx(
                 conn=conn,
                 request_id=request_id,
@@ -796,6 +905,81 @@ class SimulatedStore:
                 action_digest=action_digest,
                 now_iso=now_iso,
             )
+
+    def record_and_execute_immediate(
+        self,
+        *,
+        result: ExecutedGateResult,
+        locale: str | None = None,
+        timezone_name: str | None = None,
+        reference_datetime: str | None = None,
+        request_text: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> ExecutedGateResult:
+        """Atomically commit the simulated record, request row, and audit event in one transaction."""
+        now = now_utc or datetime.now(UTC)
+        assert result.tool_name is not None and result.action_digest is not None
+        stored_text = request_text if self.store_raw_user_text else None
+        with self._write_tx() as conn:
+            effect = self._commit_simulated_record_in_tx(
+                conn=conn,
+                request_id=result.request_id,
+                proposal_id=result.proposal_id,
+                tool_name=result.tool_name,
+                canonical_args=result.canonical_arguments,
+                action_digest=result.action_digest,
+                now_iso=now.isoformat(),
+            )
+            final_result = result.model_copy(
+                update={
+                    "simulated_effect": effect,
+                    "business_approval_status": effect.business_approval_status,
+                }
+            )
+            redacted = self._redact_result_for_storage(final_result)
+            conn.execute(
+                requests_table.insert().values(
+                    request_id=final_result.request_id,
+                    proposal_id=final_result.proposal_id,
+                    audit_correlation_id=final_result.audit_correlation_id,
+                    locale=locale,
+                    timezone=timezone_name,
+                    reference_datetime=reference_datetime,
+                    request_text=stored_text,
+                    status=final_result.status.value,
+                    reason_code=final_result.reason_code.value,
+                    tool_name=final_result.tool_name,
+                    canonical_arguments_json=json.dumps(
+                        final_result.canonical_arguments, sort_keys=True
+                    ),
+                    action_digest=final_result.action_digest,
+                    confirmation_token_sha256=None,
+                    confirmation_status=final_result.confirmation_status.value,
+                    business_approval_status=final_result.business_approval_status.value,
+                    expires_at_utc=None,
+                    gate_result_json=redacted.model_dump_json(),
+                    created_at_utc=now,
+                    updated_at_utc=now,
+                )
+            )
+            self._append_audit_event_in_tx(
+                conn,
+                audit_correlation_id=final_result.audit_correlation_id,
+                request_id=final_result.request_id,
+                proposal_id=final_result.proposal_id,
+                event_type="IMMEDIATE_SIMULATED_EXECUTION",
+                status=final_result.status.value,
+                reason_code=final_result.reason_code.value,
+                action_digest=final_result.action_digest,
+                details_dict={
+                    "record_id": effect.record_id,
+                    "tool_name": final_result.tool_name,
+                    "business_approval_status": effect.business_approval_status.value,
+                },
+                created_at_utc=now.isoformat(),
+                is_dry_run=False,
+            )
+            return final_result
 
     def _commit_simulated_record_in_tx(
         self,
@@ -947,6 +1131,7 @@ class SimulatedStore:
                 item.pop("gate_result_json", None)
                 item.pop("canonical_arguments_json", None)
                 item.pop("confirmation_token_sha256", None)
+                item.pop("consumed_token_sha256", None)
                 if isinstance(item.get("created_at_utc"), datetime):
                     item["created_at_utc"] = item["created_at_utc"].isoformat()
                 if isinstance(item.get("updated_at_utc"), datetime):
@@ -955,10 +1140,14 @@ class SimulatedStore:
                     item["expires_at_utc"] = item["expires_at_utc"].isoformat()
                 pending.append(item)
 
-            audit_count = len(conn.execute(select(audit_events_table.c.event_id)).all())
+            audit_count = int(
+                conn.execute(select(func.count()).select_from(audit_events_table)).scalar_one()
+            )
+            audit_chain_intact, _ = self._verify_audit_chain_in_conn(conn)
 
         return {
             "schema_version": SCHEMA_VERSION,
+            "audit_chain_intact": audit_chain_intact,
             "expenses": expenses,
             "events": events,
             "pending_confirmations": pending,

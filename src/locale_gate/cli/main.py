@@ -286,6 +286,46 @@ def parse_money_cmd(
         raise typer.Exit(code=EXIT_INVALID_INPUT)
 
 
+def _parse_aware_iso_datetime(raw: str) -> datetime:
+    """Parse a timezone-aware ISO-8601 datetime string or exit with EXIT_INVALID_INPUT."""
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        console.print(f"[red]Invalid ISO datetime {raw!r}:[/red] {exc}")
+        raise typer.Exit(code=EXIT_INVALID_INPUT) from exc
+    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+        console.print(
+            f"[red]Invalid reference datetime {raw!r}:[/red] timezone offset is required."
+        )
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+    return dt
+
+
+def _resolve_cli_run_dir(base: Path, run_id: str) -> Path:
+    """Resolve an evaluation run directory safely without path traversal."""
+    if not run_id or ".." in run_id or "/" in run_id or "\\" in run_id or ":" in run_id:
+        console.print(f"[red]Invalid run_id {run_id!r}: path separators are forbidden.[/red]")
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+    root = base.resolve()
+    target = (root / run_id).resolve()
+    if not target.is_relative_to(root):
+        console.print(f"[red]Invalid run_id {run_id!r}: escapes evaluations directory.[/red]")
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
+    return target
+
+
+def _resolve_cli_cases_file(settings_data_dir: str, suite_name: str) -> Path:
+    data_dir = Path(settings_data_dir)
+    parent = data_dir.parent
+    if suite_name == "adversarial":
+        cand = parent / "adversarial-v1" / "cases.jsonl"
+        return cand if cand.is_file() else Path("./data/adversarial-v1/cases.jsonl")
+    if suite_name == "adversarial-v2":
+        cand = parent / "adversarial-v2" / "cases.jsonl"
+        return cand if cand.is_file() else Path("./data/adversarial-v2/cases.jsonl")
+    return data_dir / "cases.jsonl"
+
+
 @parse_app.command("date")
 def parse_date_cmd(
     value: str = typer.Argument(..., help="Raw date string, e.g. '03.11.2026.'."),
@@ -297,7 +337,7 @@ def parse_date_cmd(
     ),
 ) -> None:
     """Deterministically parse a locale-sensitive date quotation."""
-    ref_dt = datetime.fromisoformat(reference_datetime)
+    ref_dt = _parse_aware_iso_datetime(reference_datetime)
     res = parse_date(value, locale, reference_datetime=ref_dt)
     payload = {
         "status": res.status.value,
@@ -324,7 +364,7 @@ def parse_datetime_cmd(
     ),
 ) -> None:
     """Deterministically parse a locale-sensitive datetime with DST fold/gap verification."""
-    ref_dt = datetime.fromisoformat(reference_datetime)
+    ref_dt = _parse_aware_iso_datetime(reference_datetime)
     res = parse_datetime(
         value,
         locale,
@@ -348,23 +388,25 @@ def parse_datetime_cmd(
 @app.command("run")
 def run_cmd(
     text: str = typer.Option(..., "--text", "-t", help="Natural-language user request."),
-    locale: str = typer.Option("hr-HR", "--locale", "-l", help="Trusted BCP 47 locale."),
-    timezone: str = typer.Option(
-        "Europe/Zagreb", "--timezone", "-z", help="Trusted IANA timezone."
-    ),
+    locale: str | None = typer.Option(None, "--locale", "-l", help="Trusted BCP 47 locale."),
+    timezone: str | None = typer.Option(None, "--timezone", "-z", help="Trusted IANA timezone."),
     reference_datetime: str = typer.Option(
         "2026-11-03T12:00:00+01:00",
         "--reference-datetime",
         help="Fixed timezone-aware reference datetime.",
     ),
-    dry_run: bool = typer.Option(
-        True,
+    dry_run: bool | None = typer.Option(
+        None,
         "--dry-run/--persist",
         help="Default dry-run mode does not write to SQLite. Pass --persist to queue confirmation.",
     ),
 ) -> None:
     """Run a user request through the local model adapter and deterministic execution gate."""
     settings = load_settings()
+    eff_locale = locale if locale is not None else settings.app.default_locale
+    eff_timezone = timezone if timezone is not None else settings.app.default_timezone
+    eff_dry_run = dry_run if dry_run is not None else settings.app.dry_run_by_default
+    ref_dt = _parse_aware_iso_datetime(reference_datetime)
     store = SimulatedStore(
         db_url=settings.app.db_url,
         store_raw_user_text=settings.logging.store_raw_user_text,
@@ -386,16 +428,16 @@ def run_cmd(
     ctx = TrustedRequestContext(
         request_id=f"req_{uuid.uuid4().hex[:12]}",
         text=text,
-        locale=locale,
-        timezone=timezone,
-        reference_datetime=datetime.fromisoformat(reference_datetime),
+        locale=eff_locale,
+        timezone=eff_timezone,
+        reference_datetime=ref_dt,
         require_confirmation=settings.app.require_confirmation_for_writes,
-        dry_run=dry_run,
+        dry_run=eff_dry_run,
     )
     outcome = orchestrator.run_turn(ctx)
     out_dict = json.loads(outcome.gate_result.model_dump_json())
     out_dict["telemetry"] = outcome.telemetry.__dict__
-    out_dict["dry_run"] = dry_run
+    out_dict["dry_run"] = eff_dry_run
     console.print_json(json.dumps(out_dict, indent=2, ensure_ascii=False))
 
 
@@ -461,11 +503,20 @@ def eval_validate_dataset_cmd(
 ) -> None:
     """Validate benchmark dataset schema, split integrity, and deterministic oracle consistency."""
     settings = load_settings()
+    if adversarial and adversarial_v2:
+        console.print("[red]Pass at most one of --adversarial or --adversarial-v2.[/red]")
+        raise typer.Exit(code=EXIT_INVALID_INPUT)
     if adversarial:
-        adv_file = Path("./data/adversarial-v1/cases.jsonl")
+        adv_file = _resolve_cli_cases_file(settings.app.data_dir, "adversarial")
+        if not adv_file.is_file():
+            console.print(f"[red]Dataset file not found: {adv_file}[/red]")
+            raise typer.Exit(code=EXIT_INVALID_INPUT)
         summary = validate_benchmark_dataset(adv_file)
     elif adversarial_v2:
-        adv_file = Path("./data/adversarial-v2/cases.jsonl")
+        adv_file = _resolve_cli_cases_file(settings.app.data_dir, "adversarial-v2")
+        if not adv_file.is_file():
+            console.print(f"[red]Dataset file not found: {adv_file}[/red]")
+            raise typer.Exit(code=EXIT_INVALID_INPUT)
         summary = validate_benchmark_dataset(adv_file)
     else:
         data_dir = Path(settings.app.data_dir)
@@ -511,10 +562,11 @@ def eval_run_cmd(
         raise typer.Exit(code=EXIT_INVALID_INPUT)
 
     settings = load_settings()
-    if suite == "adversarial":
-        cases_file = Path("./data/adversarial-v1/cases.jsonl")
-    elif suite == "adversarial-v2":
-        cases_file = Path("./data/adversarial-v2/cases.jsonl")
+    if suite in {"adversarial", "adversarial-v2"}:
+        cases_file = _resolve_cli_cases_file(settings.app.data_dir, suite)
+        if not cases_file.is_file():
+            console.print(f"[red]Dataset file not found: {cases_file}[/red]")
+            raise typer.Exit(code=EXIT_INVALID_INPUT)
     else:
         cases_file = Path(settings.app.data_dir) / "cases.jsonl"
         if not cases_file.is_file():
@@ -558,8 +610,8 @@ def eval_compare_cmd(
     """Compare two evaluation runs from artifacts/evaluations/."""
     settings = load_settings()
     base = Path(settings.app.artifacts_dir) / "evaluations"
-    dir_a = base / run_id_a
-    dir_b = base / run_id_b
+    dir_a = _resolve_cli_run_dir(base, run_id_a)
+    dir_b = _resolve_cli_run_dir(base, run_id_b)
     if not dir_a.is_dir() or not dir_b.is_dir():
         console.print("[red]One or both evaluation run directories do not exist.[/red]")
         raise typer.Exit(code=EXIT_INVALID_INPUT)
@@ -573,7 +625,8 @@ def eval_report_cmd(
 ) -> None:
     """Print the generated Markdown report for an evaluation run."""
     settings = load_settings()
-    report_file = Path(settings.app.artifacts_dir) / "evaluations" / run_id / "report.md"
+    base = Path(settings.app.artifacts_dir) / "evaluations"
+    report_file = _resolve_cli_run_dir(base, run_id) / "report.md"
     if not report_file.is_file():
         console.print(f"[red]Report not found at {report_file}[/red]")
         raise typer.Exit(code=EXIT_INVALID_INPUT)
@@ -594,7 +647,7 @@ def db_status_cmd() -> None:
     table.add_column("Metric", style="cyan")
     table.add_column("Value", style="green")
     table.add_row("Schema Version", str(state["schema_version"]))
-    table.add_row("Audit Chain Intact", str(state.get("audit_chain_intact", True)))
+    table.add_row("Audit Chain Intact", str(state["audit_chain_intact"]))
     table.add_row("Committed Expenses", str(state["counts"]["expenses"]))
     table.add_row("Committed Events", str(state["counts"]["events"]))
     table.add_row("Pending Confirmations", str(state["counts"]["pending_confirmations"]))
@@ -618,16 +671,19 @@ def db_reset_cmd(
 
 @api_app.command("serve")
 def api_serve_cmd(
-    host: str = typer.Option("127.0.0.1", "--host", help="Loopback bind host."),
-    port: int = typer.Option(8765, "--port", help="Port for local FastAPI server."),
+    host: str | None = typer.Option(None, "--host", help="Loopback bind host."),
+    port: int | None = typer.Option(None, "--port", help="Port for local FastAPI server."),
 ) -> None:
     """Start the local loopback-only FastAPI server."""
-    if not is_loopback_host(host):
+    settings = load_settings()
+    eff_host = host if host is not None else settings.app.bind_host
+    eff_port = port if port is not None else settings.app.port
+    if not settings.app.allow_non_loopback_bind and not is_loopback_host(eff_host):
         console.print(
-            f"[red]Security error:[/red] Refusing to bind API to non-loopback host {host!r}."
+            f"[red]Security error:[/red] Refusing to bind API to non-loopback host {eff_host!r}."
         )
         raise typer.Exit(code=EXIT_INVALID_INPUT)
-    uvicorn.run("locale_gate.api.app:create_app", host=host, port=port, factory=True)
+    uvicorn.run("locale_gate.api.app:create_app", host=eff_host, port=eff_port, factory=True)
 
 
 if __name__ == "__main__":

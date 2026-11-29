@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime
@@ -23,10 +24,16 @@ from locale_gate.config.settings import (
     load_settings,
     resolve_known_model_spec,
 )
-from locale_gate.contracts.models import TrustedRequestContext
+from locale_gate.contracts.models import (
+    TrustedRequestContext,
+    UntrustedJSONBoundsError,
+    validate_untrusted_json_value,
+)
 from locale_gate.gate.pipeline import LocaleGatePipeline
 from locale_gate.models.adapter import ModelAdapter, OpenAICompatibleLocalAdapter
 from locale_gate.tools.simulator import SimulatedStore
+
+logger = logging.getLogger(__name__)
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ALLOWLISTED_ARTIFACT_FILES = frozenset(
@@ -40,6 +47,7 @@ _ALLOWLISTED_ARTIFACT_FILES = frozenset(
         "environment.json",
         "model_manifest.json",
         "dataset_manifest.json",
+        "reproducibility_manifest.json",
     }
 )
 _ALLOWED_HOSTS = frozenset(
@@ -60,8 +68,8 @@ _ALLOWED_ORIGINS = (
 
 
 def _is_allowed_host_header(host_header: str | None) -> bool:
-    if not host_header:
-        return True
+    if not host_header or not host_header.strip():
+        return False
     raw = host_header.strip().lower()
     if raw.startswith("["):
         bracket_end = raw.find("]")
@@ -78,7 +86,7 @@ class SubmitRequestPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    text: str = Field(min_length=1, max_length=4096)
+    text: str = Field(min_length=1, max_length=8192)
     locale: str | None = Field(default="hr-HR", max_length=32)
     timezone: str | None = Field(default="Europe/Zagreb", max_length=64)
     reference_datetime: datetime = Field(
@@ -113,8 +121,8 @@ class StartEvaluationPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    suite: Literal["smoke", "pilot", "test", "dev", "adversarial", "adversarial-v2"] = Field(
-        default="smoke"
+    suite: Literal["smoke", "pilot", "test", "dev", "full", "adversarial", "adversarial-v2"] = (
+        Field(default="smoke")
     )
     model: Literal["qwen35-q4km", "gemma4-e2b-q4km", "oracle-only"] = Field(default="oracle-only")
     profile: str = Field(default="qwen35_q4km_primary", max_length=64)
@@ -190,25 +198,42 @@ def create_app(
                     },
                 )
 
-        # 3. Body size limit enforcement
+        # 3. Body size limit enforcement (streaming check prevents unbounded RAM buffering)
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > cfg.app.max_request_body_bytes:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Request body exceeds maximum allowed size."},
-            )
-        body = await request.body()
-        if len(body) > cfg.app.max_request_body_bytes:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Request body exceeds maximum allowed size."},
-            )
+        if content_length is not None:
+            try:
+                declared_len = int(content_length)
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header."},
+                )
+            if declared_len < 0:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header."},
+                )
+            if declared_len > cfg.app.max_request_body_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body exceeds maximum allowed size."},
+                )
+
+        chunks = bytearray()
+        async for chunk in request.stream():
+            chunks.extend(chunk)
+            if len(chunks) > cfg.app.max_request_body_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request body exceeds maximum allowed size."},
+                )
+        request._body = bytes(chunks)
         return await call_next(request)
 
     @api.get("/health")
     @api.get("/api/v1/health")
     def get_health() -> dict[str, Any]:
-        db_state = sim_store.get_simulated_state()
+        db_summary = sim_store.get_health_summary()
         if isinstance(model_adapter, OpenAICompatibleLocalAdapter):
             m_health = model_adapter.check_health()
         else:
@@ -220,8 +245,8 @@ def create_app(
             "default_timezone": cfg.app.default_timezone,
             "database": {
                 "reachable": True,
-                "schema_version": db_state["schema_version"],
-                "audit_chain_intact": db_state.get("audit_chain_intact", True),
+                "schema_version": db_summary["schema_version"],
+                "audit_chain_intact": db_summary["audit_chain_intact"],
             },
             "model_server": m_health,
             "local_models": cfg.model.discover_local_models(),
@@ -233,6 +258,11 @@ def create_app(
 
     @api.post("/api/v1/requests")
     def submit_request(payload: SubmitRequestPayload) -> dict[str, Any]:
+        if cfg.app.require_confirmation_for_writes and not payload.require_confirmation:
+            raise HTTPException(
+                status_code=403,
+                detail="Operator policy requires confirmation for writes; require_confirmation=false is forbidden.",
+            )
         try:
             ctx = TrustedRequestContext(
                 request_id=f"req_{uuid.uuid4().hex[:12]}",
@@ -241,13 +271,19 @@ def create_app(
                 timezone=payload.timezone,
                 reference_datetime=payload.reference_datetime,
                 default_currency=payload.default_currency,
-                require_confirmation=payload.require_confirmation,
+                require_confirmation=True
+                if cfg.app.require_confirmation_for_writes
+                else payload.require_confirmation,
                 dry_run=payload.dry_run,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         if payload.untrusted_proposal is not None:
+            try:
+                validate_untrusted_json_value(payload.untrusted_proposal)
+            except UntrustedJSONBoundsError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
             gate_res = gate.evaluate_raw_json(ctx, payload.untrusted_proposal)
             out = cast(dict[str, Any], json.loads(gate_res.model_dump_json()))
             out["telemetry"] = {"extraction_mode": "direct_proposal_override"}
@@ -322,31 +358,56 @@ def create_app(
 
     @api.post("/api/v1/reset")
     def reset_simulated_state_endpoint(payload: ResetStatePayload) -> dict[str, Any]:
-        if payload.confirm_reset:
-            sim_store.reset_all(confirmed=True)
+        if not payload.confirm_reset:
+            raise HTTPException(
+                status_code=400,
+                detail="confirm_reset=true is required to reset the simulated store.",
+            )
+        sim_store.reset_all(confirmed=True)
         return {"status": "reset", "simulated_state": sim_store.get_simulated_state()}
+
+    def _resolve_cases_file(suite_name: str) -> Path:
+        data_dir = Path(cfg.app.data_dir)
+        data_parent = data_dir.parent
+        if suite_name == "adversarial":
+            cand = data_parent / "adversarial-v1" / "cases.jsonl"
+            return cand if cand.is_file() else Path("./data/adversarial-v1/cases.jsonl")
+        if suite_name == "adversarial-v2":
+            cand = data_parent / "adversarial-v2" / "cases.jsonl"
+            return cand if cand.is_file() else Path("./data/adversarial-v2/cases.jsonl")
+        return data_dir / "cases.jsonl"
 
     @api.post("/api/v1/evaluations")
     def start_evaluation_endpoint(payload: StartEvaluationPayload) -> dict[str, Any]:
-        if payload.suite == "adversarial":
-            cases_file = Path("./data/adversarial-v1/cases.jsonl")
-        elif payload.suite == "adversarial-v2":
-            cases_file = Path("./data/adversarial-v2/cases.jsonl")
-        else:
-            cases_file = Path(cfg.app.data_dir) / "cases.jsonl"
+        cases_file = _resolve_cases_file(payload.suite)
         if not cases_file.is_file():
             raise HTTPException(status_code=404, detail=f"Dataset {cases_file} not found.")
 
-        eval_adapter = None if payload.model == "oracle-only" else model_adapter
         spec = resolve_known_model_spec(payload.model) if payload.model != "oracle-only" else None
-        runner = BenchmarkRunner(settings=cfg, adapter=eval_adapter, model_spec=spec)
-        summary = runner.run_evaluation(
-            cases_path=cases_file,
-            suite=payload.suite,
-            profile_name=payload.profile,
-            compute_gguf_hash=False,
-        )
-        return summary
+        eval_adapter: ModelAdapter | None
+        owns_eval_adapter = False
+        if payload.model == "oracle-only":
+            eval_adapter = None
+        elif spec is not None and isinstance(model_adapter, OpenAICompatibleLocalAdapter):
+            eval_model_cfg = cfg.model.model_copy(update={"path_alias": spec.path_alias})
+            eval_adapter = OpenAICompatibleLocalAdapter(
+                eval_model_cfg, prompts_dir=Path(cfg.app.prompts_dir)
+            )
+            owns_eval_adapter = True
+        else:
+            eval_adapter = model_adapter
+        try:
+            runner = BenchmarkRunner(settings=cfg, adapter=eval_adapter, model_spec=spec)
+            summary = runner.run_evaluation(
+                cases_path=cases_file,
+                suite=payload.suite,
+                profile_name=payload.profile,
+                compute_gguf_hash=False,
+            )
+            return summary
+        finally:
+            if owns_eval_adapter and isinstance(eval_adapter, OpenAICompatibleLocalAdapter):
+                eval_adapter.close()
 
     @api.get("/api/v1/evaluations")
     def list_evaluations_endpoint() -> dict[str, Any]:
@@ -364,7 +425,8 @@ def create_app(
                         else {}
                     )
                     items.append({"run": run_info, "metrics": metrics_info})
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Skipping unreadable evaluation run %s: %s", child.name, exc)
                     continue
         return {"items": items}
 
@@ -435,12 +497,7 @@ def create_app(
         limit: int = Query(100, ge=1, le=600),
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
-        if suite == "adversarial":
-            cases_file = Path("./data/adversarial-v1/cases.jsonl")
-        elif suite == "adversarial-v2":
-            cases_file = Path("./data/adversarial-v2/cases.jsonl")
-        else:
-            cases_file = Path(cfg.app.data_dir) / "cases.jsonl"
+        cases_file = _resolve_cases_file(suite)
         if not cases_file.is_file():
             return {"total": 0, "items": []}
         all_cases = load_benchmark_cases(

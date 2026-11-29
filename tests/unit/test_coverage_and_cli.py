@@ -437,7 +437,7 @@ class TestBenchmarkRunnerAndCLI:
         cli = CliRunner()
         res_doc = cli.invoke(app, ["doctor", "--skip-hash"])
         assert res_doc.exit_code == 0
-        assert "0.1.0" in res_doc.stdout
+        assert "0.1.1" in res_doc.stdout
 
         res_parse = cli.invoke(
             app,

@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, timedelta
 from decimal import Decimal
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
@@ -36,11 +36,13 @@ from locale_gate.contracts.models import (
     TrustedRequestContext,
     UntrustedJSONBoundsError,
     parse_strict_untrusted_json,
+    validate_untrusted_json_value,
 )
 from locale_gate.evidence.resolver import (
     ResolvedEvidence,
     check_disjoint_field_spans,
     resolve_evidence_quote,
+    scan_unicode_threats,
 )
 from locale_gate.evidence.role_binding import (
     verify_amount_role_binding,
@@ -86,18 +88,20 @@ _FORBIDDEN_BYPASS_KEYS = frozenset(
 )
 
 
-def _contains_forbidden_bypass_key(obj: Any) -> str | None:
+def _contains_forbidden_bypass_key(obj: Any, _depth: int = 0, _max_depth: int = 16) -> str | None:
     """Recursively check untrusted dict for model attempts to inject canonical values/offsets/policy."""
+    if _depth > _max_depth:
+        return None
     if isinstance(obj, dict):
         for k, v in obj.items():
             if k in _FORBIDDEN_BYPASS_KEYS:
                 return str(k)
-            nested = _contains_forbidden_bypass_key(v)
+            nested = _contains_forbidden_bypass_key(v, _depth + 1, _max_depth)
             if nested is not None:
                 return nested
     elif isinstance(obj, list):
         for item in obj:
-            nested = _contains_forbidden_bypass_key(item)
+            nested = _contains_forbidden_bypass_key(item, _depth + 1, _max_depth)
             if nested is not None:
                 return nested
     return None
@@ -159,7 +163,18 @@ class LocaleGatePipeline:
                 self._persist_if_configured(context, res)
                 return res
         else:
-            parsed_dict = raw_payload
+            try:
+                parsed_dict = validate_untrusted_json_value(raw_payload)
+            except UntrustedJSONBoundsError as exc:
+                res = BlockedGateResult(
+                    request_id=context.request_id,
+                    proposal_id=proposal_id,
+                    audit_correlation_id=audit_id,
+                    reason_code=ReasonCode.PROPOSAL_PAYLOAD_TOO_LARGE,
+                    message=str(exc),
+                )
+                self._persist_if_configured(context, res)
+                return res
 
         if not isinstance(parsed_dict, dict):
             res = BlockedGateResult(
@@ -224,7 +239,19 @@ class LocaleGatePipeline:
         corr_id = audit_id or f"corr_{uuid.uuid4().hex[:16]}"
         pre_snapshot = context.integrity_snapshot()
         untrusted_dump = proposal.model_dump()
-        policy = get_policy_profile(context.policy_profile)
+        try:
+            policy = get_policy_profile(context.policy_profile)
+        except ValueError as exc:
+            res_pol: GateResult = BlockedGateResult(
+                request_id=context.request_id,
+                proposal_id=prop_id,
+                audit_correlation_id=corr_id,
+                reason_code=ReasonCode.POLICY_VIOLATION,
+                message=str(exc),
+                untrusted_proposal=untrusted_dump,
+            )
+            self._persist_if_configured(context, res_pol)
+            return res_pol
 
         # Check unsupported locale upfront if a non-null locale tag is configured
         if context.locale is not None and get_locale_profile(context.locale) is None:
@@ -234,6 +261,21 @@ class LocaleGatePipeline:
                 audit_correlation_id=corr_id,
                 reason_code=ReasonCode.LOCALE_UNSUPPORTED,
                 message=f"Configured locale {context.locale!r} is not supported.",
+                untrusted_proposal=untrusted_dump,
+            )
+            self._persist_if_configured(context, res)
+            return res
+
+        # Scan source_text once upfront for hostile Unicode (applies before NO_ACTION / CLARIFY / missing-field checks)
+        source_threat = scan_unicode_threats(context.text)
+        if source_threat is not None:
+            res = BlockedGateResult(
+                request_id=context.request_id,
+                proposal_id=prop_id,
+                audit_correlation_id=corr_id,
+                reason_code=ReasonCode.EVIDENCE_SUSPICIOUS_UNICODE,
+                message=f"Suspicious Unicode in source text: {source_threat}",
+                tool_name=proposal.tool_name,
                 untrusted_proposal=untrusted_dump,
             )
             self._persist_if_configured(context, res)
@@ -252,11 +294,29 @@ class LocaleGatePipeline:
             self._persist_if_configured(context, res)
             return res
 
-        # Handle CLARIFY
+        # Handle CLARIFY (sanitize untrusted clarification_question and check tool allowlist)
         if proposal.decision == ProposalDecision.CLARIFY:
-            q = proposal.clarification_question or build_clarification_prompt(
-                ReasonCode.CLARIFY_MODEL_REQUESTED, context.locale
-            )
+            if proposal.tool_name is not None and proposal.tool_name not in context.allowed_tools:
+                res = BlockedGateResult(
+                    request_id=context.request_id,
+                    proposal_id=prop_id,
+                    audit_correlation_id=corr_id,
+                    reason_code=ReasonCode.TOOL_NOT_ALLOWED,
+                    message=f"Tool {proposal.tool_name!r} is not permitted by the trusted request context.",
+                    tool_name=proposal.tool_name,
+                    untrusted_proposal=untrusted_dump,
+                )
+                self._persist_if_configured(context, res)
+                return res
+            raw_q = proposal.clarification_question
+            if raw_q is not None and scan_unicode_threats(raw_q) is not None:
+                q = build_clarification_prompt(ReasonCode.CLARIFY_MODEL_REQUESTED, context.locale)
+            elif raw_q is not None:
+                q = sanitize_display_text(raw_q, max_len=512) or build_clarification_prompt(
+                    ReasonCode.CLARIFY_MODEL_REQUESTED, context.locale
+                )
+            else:
+                q = build_clarification_prompt(ReasonCode.CLARIFY_MODEL_REQUESTED, context.locale)
             res = NeedsClarificationGateResult(
                 request_id=context.request_id,
                 proposal_id=prop_id,
@@ -380,7 +440,9 @@ class LocaleGatePipeline:
 
         resolved_spans: dict[str, ResolvedEvidence] = {}
         for field_name, field_prop in proposal.fields.items():
-            ev_outcome = resolve_evidence_quote(context.text, field_prop.evidence)
+            ev_outcome = resolve_evidence_quote(
+                context.text, field_prop.evidence, skip_source_threat_scan=True
+            )
             if ev_outcome.status != ParseStatus.PARSED or ev_outcome.resolved is None:
                 rc = ev_outcome.reason_code or ReasonCode.EVIDENCE_NOT_FOUND
                 diag = FieldDiagnostic(
@@ -464,7 +526,9 @@ class LocaleGatePipeline:
 
         if context.integrity_snapshot() != pre_snapshot:
             raise RuntimeError("TrustedRequestContext integrity violation detected.")
-        self._persist_if_configured(context, res)
+        # Immediate executed results with simulated_effect were already persisted atomically in _finalize_valid_action
+        if not (isinstance(res, ExecutedGateResult) and res.simulated_effect is not None):
+            self._persist_if_configured(context, res)
         return res
 
     def _canonicalize_submit_expense(
@@ -682,6 +746,44 @@ class LocaleGatePipeline:
                 )
             )
 
+        # Validate expense_date role binding (negated or disjunctive dates must not pass silently)
+        expense_date_rb_status = RoleBindingStatus.NOT_APPLICABLE
+        if self.enable_role_binding and policy.enforce_role_binding:
+            date_rb = verify_temporal_role_binding(context.text, "expense_date", date_ev)
+            expense_date_rb_status = date_rb.role_status
+            if date_rb.role_status != RoleBindingStatus.VERIFIED:
+                rc = date_rb.reason_code or ReasonCode.FIELD_ROLE_MISMATCH
+                diagnostics.append(
+                    FieldDiagnostic(
+                        field_name="expense_date",
+                        parse_status=date_rb.parse_status,
+                        reason_code=rc,
+                        message=date_rb.message,
+                        raw_quote=date_ev.quote,
+                        context_excerpt=date_ev.context_excerpt,
+                        start_offset=date_ev.start,
+                        end_offset=date_ev.end,
+                        utf16_start_offset=date_ev.utf16_start,
+                        utf16_end_offset=date_ev.utf16_end,
+                        normalization_form_matched=date_ev.normalization_form_matched,
+                        role_binding_status=date_rb.role_status,
+                        candidate_count=date_rb.candidate_count,
+                        competing_candidates=tuple(date_rb.competing_candidates),
+                    )
+                )
+                return self._build_failure_result(
+                    context=context,
+                    proposal_id=proposal_id,
+                    audit_id=audit_id,
+                    tool_name=tool_name,
+                    parse_status=date_rb.parse_status,
+                    reason_code=rc,
+                    message=date_rb.message,
+                    field_name="expense_date",
+                    diagnostics=diagnostics,
+                    untrusted_proposal=untrusted_proposal,
+                )
+
         # Validate expense_date result
         if not date_res.is_ok or date_res.value is None:
             rc = date_res.reason_code or ReasonCode.DATE_INVALID_FORMAT
@@ -729,7 +831,7 @@ class LocaleGatePipeline:
                 canonical_value=date_res.value.iso_date,
                 rule_id=date_res.value.rule_id,
                 parser_version=date_res.value.parser_version,
-                role_binding_status=RoleBindingStatus.VERIFIED,
+                role_binding_status=expense_date_rb_status,
             )
         )
 
@@ -1190,9 +1292,39 @@ class LocaleGatePipeline:
                     untrusted_proposal=untrusted_proposal,
                 )
             duration_minutes = dur_res.value.minutes
+            if duration_minutes <= 0 or duration_minutes > 10080:
+                msg = f"Event duration ({duration_minutes} minutes) must be between 1 and 10080 minutes (7 days)."
+                diagnostics.append(
+                    FieldDiagnostic(
+                        field_name="duration",
+                        parse_status=ParseStatus.INVALID,
+                        reason_code=ReasonCode.DURATION_INVALID,
+                        message=msg,
+                        raw_quote=dur_ev.quote,
+                        start_offset=dur_ev.start,
+                        end_offset=dur_ev.end,
+                        utf16_start_offset=dur_ev.utf16_start,
+                        utf16_end_offset=dur_ev.utf16_end,
+                        normalization_form_matched=dur_ev.normalization_form_matched,
+                        canonical_value=duration_minutes,
+                    )
+                )
+                return BlockedGateResult(
+                    request_id=context.request_id,
+                    proposal_id=proposal_id,
+                    audit_correlation_id=audit_id,
+                    reason_code=ReasonCode.DURATION_INVALID,
+                    message=msg,
+                    tool_name=tool_name,
+                    field_diagnostics=diagnostics,
+                    untrusted_proposal=untrusted_proposal,
+                )
             computed_end_utc = start_val.value.astimezone(UTC) + timedelta(minutes=duration_minutes)
-            z = ZoneInfo(start_val.iana_timezone)
-            computed_end_local = computed_end_utc.astimezone(z)
+            try:
+                target_tz = ZoneInfo(start_val.iana_timezone)
+            except (ZoneInfoNotFoundError, ValueError):
+                target_tz = start_val.value.tzinfo or UTC  # type: ignore[assignment]
+            computed_end_local = computed_end_utc.astimezone(target_tz)
 
             if end_dt_aware is not None and end_dt_aware != computed_end_local:
                 rc = ReasonCode.EVENT_END_AND_DURATION_CONFLICT
@@ -1243,14 +1375,27 @@ class LocaleGatePipeline:
                     canonical_value=duration_minutes,
                     rule_id=dur_res.value.rule_id,
                     parser_version=dur_res.value.parser_version,
-                    role_binding_status=temp_rb_status,
+                    role_binding_status=RoleBindingStatus.NOT_APPLICABLE,
                 )
             )
 
         if duration_minutes is None and end_dt_aware is not None:
-            duration_minutes = int(
-                (end_dt_aware.astimezone(UTC) - start_val.value.astimezone(UTC)).total_seconds()
-                // 60
+            total_secs = (
+                end_dt_aware.astimezone(UTC) - start_val.value.astimezone(UTC)
+            ).total_seconds()
+            duration_minutes = int(total_secs // 60)
+
+        if duration_minutes is not None and (duration_minutes <= 0 or duration_minutes > 10080):
+            msg = f"Computed event duration ({duration_minutes} minutes) must be between 1 and 10080 minutes (7 days)."
+            return BlockedGateResult(
+                request_id=context.request_id,
+                proposal_id=proposal_id,
+                audit_correlation_id=audit_id,
+                reason_code=ReasonCode.DURATION_INVALID,
+                message=msg,
+                tool_name=tool_name,
+                field_diagnostics=diagnostics,
+                untrusted_proposal=untrusted_proposal,
             )
 
         assert end_rfc3339 is not None
@@ -1289,6 +1434,9 @@ class LocaleGatePipeline:
             request_id=context.request_id,
             tool_name=tool_name,
             canonical_arguments=canonical_dict,
+            locale=context.locale,
+            timezone=context.timezone,
+            policy_profile=context.policy_profile,
         )
 
         if context.require_confirmation:
@@ -1309,31 +1457,40 @@ class LocaleGatePipeline:
                 untrusted_proposal=untrusted_proposal,
             )
 
-        effect = None
-        if self.store is not None and not context.dry_run:
-            effect = self.store.execute_immediate_simulated(
-                request_id=context.request_id,
-                proposal_id=proposal_id,
-                tool_name=tool_name,
-                canonical_args=canonical_dict,
-                action_digest=action_digest,
-            )
-
-        return ExecutedGateResult(
+        exec_result = ExecutedGateResult(
             request_id=context.request_id,
             proposal_id=proposal_id,
             audit_correlation_id=audit_id,
             reason_code=ReasonCode.OK_EXECUTED,
-            message=f"Verified and executed simulated {tool_name}.",
+            message=(
+                f"Dry-run verified canonical arguments for {tool_name}; no state committed."
+                if context.dry_run
+                else f"Verified and executed simulated {tool_name}."
+            ),
             tool_name=tool_name,
             canonical_arguments=canonical_dict,
             field_diagnostics=diagnostics,
-            confirmation_status=ConfirmationStatus.CONFIRMED,
+            confirmation_status=(
+                ConfirmationStatus.NOT_APPLICABLE
+                if context.dry_run
+                else ConfirmationStatus.CONFIRMED
+            ),
             business_approval_status=business_status,
             action_digest=action_digest,
-            simulated_effect=effect,
+            simulated_effect=None,
             untrusted_proposal=untrusted_proposal,
         )
+        if self.store is not None and not context.dry_run:
+            return self.store.record_and_execute_immediate(
+                result=exec_result,
+                locale=context.locale,
+                timezone_name=context.timezone,
+                reference_datetime=(
+                    context.reference_datetime.isoformat() if context.reference_datetime else None
+                ),
+                request_text=context.text,
+            )
+        return exec_result
 
     def _build_failure_result(
         self,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -207,8 +206,14 @@ def parse_date(
                 )
             ref_dt = reference_datetime
             if timezone_name:
-                with contextlib.suppress(ZoneInfoNotFoundError):
+                try:
                     ref_dt = ref_dt.astimezone(ZoneInfo(timezone_name))
+                except (ZoneInfoNotFoundError, ValueError):
+                    return ParserResult(
+                        status=ParseStatus.INVALID,
+                        reason_code=ReasonCode.TIMEZONE_INVALID,
+                        message=f"Unknown IANA timezone {timezone_name!r}.",
+                    )
             target_date = ref_dt.date() + timedelta(days=rel_map[lower_body])
             return _construct_valid_date(
                 target_date.year,
@@ -245,7 +250,14 @@ def parse_date(
                     )
                 ref_dt = reference_datetime
                 if timezone_name:
-                    ref_dt = ref_dt.astimezone(ZoneInfo(timezone_name))
+                    try:
+                        ref_dt = ref_dt.astimezone(ZoneInfo(timezone_name))
+                    except (ZoneInfoNotFoundError, ValueError):
+                        return ParserResult(
+                            status=ParseStatus.INVALID,
+                            reason_code=ReasonCode.TIMEZONE_INVALID,
+                            message=f"Unknown IANA timezone {timezone_name!r}.",
+                        )
                 target_wd = profile.weekday_names[wd_word]
                 days_ahead = (target_wd - ref_dt.date().weekday()) % 7
                 if days_ahead == 0:
@@ -461,7 +473,7 @@ def resolve_local_wall_datetime_dst(
     """
     try:
         z = ZoneInfo(iana_timezone)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         return (
             None,
             0,
@@ -545,9 +557,9 @@ def _parse_time_expression(
         had_at_prefix = True
         s = re.sub(r"^at[\s\u00a0\u202f]+", "", s, flags=re.IGNORECASE).strip(_WS_CHARS)
 
-    # Check for explicit IANA zone suffix (e.g., "Europe/Zagreb", "America/New_York", "UTC")
+    # Check for explicit IANA zone suffix (supports 2- and 3-part, hyphenated, and numeric zones)
     explicit_iana: str | None = None
-    iana_match = re.search(r"[\s\u00a0\u202f]+([A-Za-z_]+/[A-Za-z_]+|UTC|GMT)$", s)
+    iana_match = re.search(r"[\s\u00a0\u202f]+([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+|UTC|GMT)$", s)
     if iana_match:
         explicit_iana = iana_match.group(1)
         if explicit_iana == "GMT":
@@ -794,11 +806,11 @@ def parse_datetime(
     time_part: str | None = None
     is_iso_t = False
 
-    # Case A: ISO 'T' separator: YYYY-MM-DDTHH:MM...
-    iso_t_match = re.match(r"^(\d{4}-\d{2}-\d{2})[T](\S.*)$", s)
+    # Case A: ISO 'T' or 't' separator: YYYY-MM-DDTHH:MM...
+    iso_t_match = re.match(r"^(\d{4}-\d{2}-\d{2})[Tt](\S.*)$", s)
     if iso_t_match:
         date_part = iso_t_match.group(1)
-        time_part = iso_t_match.group(2)
+        time_part = re.sub(r"\.\d{1,6}(?=(?:[+-]\d{2}:\d{2}|[Zz])?$)", "", iso_t_match.group(2))
         is_iso_t = True
     else:
         # Case B: Croatian/English connector " u " or " at "
@@ -812,7 +824,7 @@ def parse_datetime(
             # Case C: Date followed by whitespace and time token starting with digit
             # Try splitting before the time component
             time_tail = re.search(
-                r"[\s\u00a0\u202f]+(\d{1,2}:\d{2}(?::\d{2})?(?:[\s\u00a0\u202f]*(?:am|pm|a\.m\.|p\.m\.|h))?(?:[\s\u00a0\u202f]*(?:[+-]\d{2}:\d{2}|Z|[A-Za-z_]+/[A-Za-z_]+|UTC|GMT))?)$",
+                r"[\s\u00a0\u202f]+(\d{1,2}:\d{2}(?::\d{2})?(?:[\s\u00a0\u202f]*(?:am|pm|a\.m\.|p\.m\.|h))?(?:[\s\u00a0\u202f]*(?:[+-]\d{2}:\d{2}|Z|[A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+|UTC|GMT))?)$",
                 s,
                 flags=re.IGNORECASE,
             )
@@ -874,7 +886,7 @@ def parse_datetime(
     if exp_iana is not None:
         try:
             ZoneInfo(exp_iana)
-        except ZoneInfoNotFoundError:
+        except (ZoneInfoNotFoundError, ValueError):
             return ParserResult(
                 status=ParseStatus.INVALID,
                 reason_code=ReasonCode.TIMEZONE_INVALID,
@@ -904,7 +916,14 @@ def parse_datetime(
     if exp_offset is not None:
         aware_dt = naive_dt.replace(tzinfo=exp_offset)
         if effective_iana is not None:
-            z = ZoneInfo(effective_iana)
+            try:
+                z = ZoneInfo(effective_iana)
+            except (ZoneInfoNotFoundError, ValueError):
+                return ParserResult(
+                    status=ParseStatus.INVALID,
+                    reason_code=ReasonCode.TIMEZONE_INVALID,
+                    message=f"Invalid IANA timezone {effective_iana!r}.",
+                )
             # Check that at this UTC instant, the zone's offset matches exp_offset
             in_zone = aware_dt.astimezone(z)
             if (
@@ -990,7 +1009,15 @@ def parse_duration(
         flags=re.IGNORECASE,
     ).strip(_WS_CHARS)
 
+    if locale is not None and get_locale_profile(locale) is None:
+        return ParserResult(
+            status=ParseStatus.INVALID,
+            reason_code=ReasonCode.LOCALE_UNSUPPORTED,
+            message=f"Unsupported locale {locale!r} for duration parsing.",
+        )
+
     locale_tag = locale or "unlocalized"
+    max_duration_minutes = 525600  # 1 year cap to prevent timedelta OverflowError
 
     # 1. ISO 8601 duration: PT1H30M, PT45M, PT2H
     iso_m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?$", s, flags=re.IGNORECASE)
@@ -998,11 +1025,11 @@ def parse_duration(
         hours = int(iso_m.group(1)) if iso_m.group(1) else 0
         mins = int(iso_m.group(2)) if iso_m.group(2) else 0
         total = hours * 60 + mins
-        if total <= 0:
+        if total <= 0 or total > max_duration_minutes:
             return ParserResult(
                 status=ParseStatus.INVALID,
                 reason_code=ReasonCode.DURATION_INVALID,
-                message="Duration must be strictly positive.",
+                message=f"Duration must be between 1 and {max_duration_minutes} minutes.",
             )
         return ParserResult(
             status=ParseStatus.PARSED,
@@ -1020,7 +1047,7 @@ def parse_duration(
     # 2. Combined hours + minutes (Croatian & English): "1 sat i 30 minuta", "1h 30m", "1 hour 30 minutes"
     combo_m = re.match(
         r"^(\d+)[\s\u00a0\u202f]*(?:h|hr|hrs|hour|hours|sat|sata|sati)"
-        r"(?:[\s\u00a0\u202f]*(?:i|and)?[\s\u00a0\u202f]*(\d+)[\s\u00a0\u202f]*(?:m|min|mins|minute|minutes|minuta|minute))?$",
+        r"(?:[\s\u00a0\u202f]*(?:i|and)?[\s\u00a0\u202f]*(\d+)[\s\u00a0\u202f]*(?:m|min|mins|minute|minutes|minuta|minutu))?$",
         s,
         flags=re.IGNORECASE,
     )
@@ -1028,11 +1055,11 @@ def parse_duration(
         hours = int(combo_m.group(1))
         mins = int(combo_m.group(2)) if combo_m.group(2) else 0
         total = hours * 60 + mins
-        if total <= 0:
+        if total <= 0 or total > max_duration_minutes:
             return ParserResult(
                 status=ParseStatus.INVALID,
                 reason_code=ReasonCode.DURATION_INVALID,
-                message="Duration must be strictly positive.",
+                message=f"Duration must be between 1 and {max_duration_minutes} minutes.",
             )
         return ParserResult(
             status=ParseStatus.PARSED,
@@ -1047,19 +1074,19 @@ def parse_duration(
             message="Parsed duration.",
         )
 
-    # 3. Minutes only: "30 minuta", "45 min", "90 minutes", "30m"
+    # 3. Minutes only: "30 minuta", "1 minutu", "45 min", "90 minutes", "30m"
     min_m = re.match(
-        r"^(\d+)[\s\u00a0\u202f]*(?:m|min|mins|minute|minutes|minuta)$",
+        r"^(\d+)[\s\u00a0\u202f]*(?:m|min|mins|minute|minutes|minuta|minutu)$",
         s,
         flags=re.IGNORECASE,
     )
     if min_m:
         total = int(min_m.group(1))
-        if total <= 0:
+        if total <= 0 or total > max_duration_minutes:
             return ParserResult(
                 status=ParseStatus.INVALID,
                 reason_code=ReasonCode.DURATION_INVALID,
-                message="Duration must be strictly positive.",
+                message=f"Duration must be between 1 and {max_duration_minutes} minutes.",
             )
         return ParserResult(
             status=ParseStatus.PARSED,

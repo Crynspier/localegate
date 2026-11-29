@@ -96,58 +96,93 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+_MAX_GGUF_KV_COUNT = 65_536
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024  # 16 MiB
+_MAX_GGUF_ARRAY_LEN = 1_000_000
+_MAX_GGUF_ARRAY_DEPTH = 8
+
+
 def read_gguf_header_metadata(path: Path) -> dict[str, Any]:
-    """Read GGUF v2/v3 header and key-value metadata directly from binary file."""
+    """Read GGUF v2/v3 header and key-value metadata directly from binary file with strict bounds."""
+    file_size = path.stat().st_size
     with path.open("rb") as f:
+
+        def _read_exact(n: int) -> bytes:
+            data = f.read(n)
+            if len(data) != n:
+                raise ValueError(f"Truncated GGUF header in {path.name} (expected {n} bytes).")
+            return data
+
         magic = f.read(4)
         if magic != b"GGUF":
             raise ValueError(f"File {path.name} is not a valid GGUF file (magic={magic!r}).")
-        version, tensor_count, kv_count = struct.unpack("<IQQ", f.read(20))
+        try:
+            version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(20))
+        except struct.error as exc:
+            raise ValueError(f"Malformed GGUF header in {path.name}: {exc}") from exc
+
+        if kv_count > _MAX_GGUF_KV_COUNT:
+            raise ValueError(
+                f"GGUF kv_count ({kv_count}) exceeds safety cap ({_MAX_GGUF_KV_COUNT})."
+            )
 
         def _read_str() -> str:
-            n = struct.unpack("<Q", f.read(8))[0]
-            return f.read(n).decode("utf-8", errors="replace")
+            n = struct.unpack("<Q", _read_exact(8))[0]
+            if n > _MAX_GGUF_STR_BYTES or n > file_size:
+                raise ValueError(
+                    f"GGUF string length ({n} bytes) exceeds bounds (cap={_MAX_GGUF_STR_BYTES}, file={file_size})."
+                )
+            return _read_exact(n).decode("utf-8", errors="replace")
 
-        def _read_val(vtype: int) -> Any:
+        def _read_val(vtype: int, depth: int = 0) -> Any:
+            if depth > _MAX_GGUF_ARRAY_DEPTH:
+                raise ValueError(f"GGUF nested array depth exceeds cap ({_MAX_GGUF_ARRAY_DEPTH}).")
             if vtype == 0:
-                return struct.unpack("<B", f.read(1))[0]
+                return struct.unpack("<B", _read_exact(1))[0]
             if vtype == 1:
-                return struct.unpack("<b", f.read(1))[0]
+                return struct.unpack("<b", _read_exact(1))[0]
             if vtype == 2:
-                return struct.unpack("<H", f.read(2))[0]
+                return struct.unpack("<H", _read_exact(2))[0]
             if vtype == 3:
-                return struct.unpack("<h", f.read(2))[0]
+                return struct.unpack("<h", _read_exact(2))[0]
             if vtype == 4:
-                return struct.unpack("<I", f.read(4))[0]
+                return struct.unpack("<I", _read_exact(4))[0]
             if vtype == 5:
-                return struct.unpack("<i", f.read(4))[0]
+                return struct.unpack("<i", _read_exact(4))[0]
             if vtype == 6:
-                return struct.unpack("<f", f.read(4))[0]
+                return struct.unpack("<f", _read_exact(4))[0]
             if vtype == 7:
-                return struct.unpack("<B", f.read(1))[0] != 0
+                return struct.unpack("<B", _read_exact(1))[0] != 0
             if vtype == 8:
                 return _read_str()
             if vtype == 9:
-                atype, alen = struct.unpack("<IQ", f.read(12))
+                atype, alen = struct.unpack("<IQ", _read_exact(12))
+                if alen > _MAX_GGUF_ARRAY_LEN:
+                    raise ValueError(
+                        f"GGUF array length ({alen}) exceeds safety cap ({_MAX_GGUF_ARRAY_LEN})."
+                    )
                 if alen > 32:
                     for _ in range(alen):
-                        _read_val(atype)
+                        _read_val(atype, depth + 1)
                     return f"<array len={alen}>"
-                return [_read_val(atype) for _ in range(alen)]
+                return [_read_val(atype, depth + 1) for _ in range(alen)]
             if vtype == 10:
-                return struct.unpack("<Q", f.read(8))[0]
+                return struct.unpack("<Q", _read_exact(8))[0]
             if vtype == 11:
-                return struct.unpack("<q", f.read(8))[0]
+                return struct.unpack("<q", _read_exact(8))[0]
             if vtype == 12:
-                return struct.unpack("<d", f.read(8))[0]
+                return struct.unpack("<d", _read_exact(8))[0]
             raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
         kv: dict[str, Any] = {}
-        for _ in range(kv_count):
-            k = _read_str()
-            vt = struct.unpack("<I", f.read(4))[0]
-            v = _read_val(vt)
-            kv[k] = v
+        try:
+            for _ in range(kv_count):
+                k = _read_str()
+                vt = struct.unpack("<I", _read_exact(4))[0]
+                v = _read_val(vt)
+                kv[k] = v
+        except struct.error as exc:
+            raise ValueError(f"Malformed GGUF metadata entry in {path.name}: {exc}") from exc
 
     return {
         "gguf_version": version,
@@ -251,8 +286,8 @@ def inspect_gguf_artifact(
     elif isinstance(repo_url, str):
         source_repo = repo_url
 
-    ctx_key = f"{arch}.context_length" if arch else "qwen35.context_length"
-    native_ctx = kv.get(ctx_key)
+    ctx_key = f"{arch}.context_length" if arch else None
+    native_ctx = kv.get(ctx_key) if ctx_key else None
 
     sha256_str = compute_file_sha256(path) if compute_hash else "skipped"
     resolved_llama_ver = (
@@ -260,7 +295,7 @@ def inspect_gguf_artifact(
     )
 
     return GGUFArtifactManifest(
-        model_family=str(gen_name or "Qwen3.5-4B"),
+        model_family=str(gen_name or path.stem),
         format="GGUF",
         quantization=quant_str,
         quantization_verified_from_header=quant_verified,

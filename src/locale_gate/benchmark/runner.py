@@ -79,10 +79,22 @@ class BenchmarkRunner:
             run_id
             or f"eval_{suite}_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
         )
-        out_dir = Path(self.settings.app.artifacts_dir) / "evaluations" / effective_run_id
+        if (
+            not effective_run_id
+            or ".." in effective_run_id
+            or "/" in effective_run_id
+            or "\\" in effective_run_id
+            or ":" in effective_run_id
+        ):
+            raise ValueError(f"Invalid run_id {effective_run_id!r}: path separators are forbidden.")
+        evals_root = (Path(self.settings.app.artifacts_dir) / "evaluations").resolve()
+        out_dir = (evals_root / effective_run_id).resolve()
+        if not out_dir.is_relative_to(evals_root):
+            raise ValueError(f"run_id {effective_run_id!r} escapes evaluations directory.")
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        cases = load_benchmark_cases(cases_path, suite=suite, only_audited=True)
+        loader_suite = "full" if suite in {"adversarial", "adversarial-v2"} else suite
+        cases = load_benchmark_cases(cases_path, suite=loader_suite, only_audited=True)
         prof_key = (
             profile_name
             or (self.model_spec.default_profile if self.model_spec else None)
@@ -264,7 +276,7 @@ class BenchmarkRunner:
             )
             model_manifest_dict = manifest.to_public_dict()
             if not compute_gguf_hash and self.model_spec is not None:
-                model_manifest_dict["sha256"] = self.model_spec.expected_sha256
+                model_manifest_dict["expected_sha256"] = self.model_spec.expected_sha256
         else:
             model_manifest_dict = {
                 "model_family": self.model_spec.model_family if self.model_spec else "Qwen3.5-4B",

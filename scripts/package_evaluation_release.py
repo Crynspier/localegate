@@ -23,10 +23,21 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tomllib
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+
+def _read_project_version(project_root: Path) -> str:
+    pyproject_path = project_root / "pyproject.toml"
+    with open(pyproject_path, "rb") as f:
+        data = tomllib.load(f)
+    version = data.get("project", {}).get("version")
+    if not isinstance(version, str) or not version:
+        raise ValueError(f"Could not read project.version from {pyproject_path}")
+    return version
 
 
 def _compute_sha256(file_path: Path) -> str:
@@ -94,44 +105,36 @@ def audit_file_content(path: Path) -> None:
         re.compile(r"github_pat_[0-9a-zA-Z_]{82}"),
         re.compile(r"xox[baprs]-[0-9a-zA-Z]{10,48}"),
     ]
-    text_extensions = {".json", ".jsonl", ".md", ".txt", ".csv", ".py", ".yml", ".yaml"}
+    text_extensions = {".json", ".jsonl", ".md", ".txt", ".csv", ".py", ".yml", ".yaml", ".ps1"}
+    home_path_re = re.compile(
+        r"(?:[A-Za-z]:[/\\]Users[/\\](?!<)[A-Za-z0-9._-]+|/(?:Users|home)/(?!<)[A-Za-z0-9._-]+/)"
+    )
     if path.suffix.lower() in text_extensions and path.stat().st_size < 10_000_000:
-        try:
-            content = path.read_text(encoding="utf-8", errors="ignore")
-            # 1. Prohibit raw home directories like C:\Users\<name>
-            if (
-                "C:\\Users\\" in content or "C:/Users/" in content
-            ) and "path sanitization" not in content.lower():
-                raise ValueError(f"Leaked local Windows path detected in {path}")
+        content = path.read_text(encoding="utf-8", errors="replace")
+        is_packager_or_verifier = path.name in {
+            "package_evaluation_release.py",
+            "verify_clean_release_archive.py",
+        }
+        # 1. Prohibit raw home directories like C:\Users\<user>, /Users/<user>/, /home/<user>/
+        if not is_packager_or_verifier and home_path_re.search(content):
+            raise ValueError(f"Leaked local home path detected in {path}")
 
-            # 2. Check for indirect sealed-dataset leakage in public/derived files
-            is_sealed_doc = (
-                "data/adversarial-v2" in path.as_posix()
-                or "package_evaluation_release" in path.name
-            )
-            if not is_sealed_doc:
-                for marker in sealed_leakage_markers:
-                    if marker in content:
-                        raise ValueError(
-                            f"Indirect sealed dataset leakage ({marker}) detected in {path}"
-                        )
+        # 2. Check for indirect sealed-dataset leakage in public/derived files
+        is_sealed_doc = "data/adversarial-v2" in path.as_posix() or is_packager_or_verifier
+        if not is_sealed_doc:
+            for marker in sealed_leakage_markers:
+                if marker in content:
+                    raise ValueError(
+                        f"Indirect sealed dataset leakage ({marker}) detected in {path}"
+                    )
 
-            # 3. Secret and credential scanner
+        # 3. Secret and credential scanner
+        if not is_packager_or_verifier:
             for pattern in secret_patterns:
                 if pattern.search(content):
                     raise ValueError(
                         f"Potential secret pattern detected in {path}: {pattern.pattern}"
                     )
-        except Exception as exc:
-            if any(
-                term in str(exc)
-                for term in (
-                    "Leaked local Windows path",
-                    "Indirect sealed dataset leakage",
-                    "Potential secret",
-                )
-            ):
-                raise
 
 
 def create_evaluation_package(
@@ -174,12 +177,14 @@ def create_evaluation_package(
 
     # 3. Documentation & Reports
     docs_to_include = [
+        "docs/research-report.md",
         "docs/reproducibility.md",
         "docs/evaluation-methodology.md",
         "docs/concurrency-stress-report.md",
         "docs/threat-model.md",
         "docs/architecture.md",
         "docs/parser-rules.md",
+        "docs/locale-rules.md",
         "docs/dataset-card.md",
         "docs/api-reference.md",
         "docs/model-setup-windows.md",
@@ -215,22 +220,46 @@ def create_evaluation_package(
     # 6. Source Code, Tests, Scripts, and Reproducible Lockfiles
     # Enables an external researcher to unpackage into a clean directory and immediately execute:
     # uv sync --locked && uv run locale-gate eval validate-dataset && uv run pytest tests/regression/test_adversarial_model_regressions.py
+    if (project_root / ".gitattributes").exists():
+        files_to_bundle.append((project_root / ".gitattributes", ".gitattributes"))
     if (project_root / "uv.lock").exists():
         files_to_bundle.append((project_root / "uv.lock", "uv.lock"))
-    if (project_root / "web" / "package-lock.json").exists():
-        files_to_bundle.append(
-            (project_root / "web" / "package-lock.json", "web/package-lock.json")
-        )
+    web_root = project_root / "web"
+    if web_root.is_dir():
+        for web_file in (
+            "package.json",
+            "package-lock.json",
+            "index.html",
+            "vite.config.ts",
+            "tsconfig.json",
+            "eslint.config.js",
+        ):
+            wp = web_root / web_file
+            if wp.is_file():
+                files_to_bundle.append((wp, f"web/{web_file}"))
+        for subdir in ("src", "tests"):
+            subpath = web_root / subdir
+            if subpath.is_dir():
+                for p in subpath.rglob("*"):
+                    if p.is_file() and p.suffix.lower() in {".ts", ".tsx", ".css", ".js", ".json"}:
+                        rel_posix = p.relative_to(project_root).as_posix()
+                        files_to_bundle.append((p, rel_posix))
 
     for p in (project_root / "src").rglob("*.py"):
         rel_posix = p.relative_to(project_root).as_posix()
         files_to_bundle.append((p, rel_posix))
+    py_typed = project_root / "src" / "locale_gate" / "py.typed"
+    if py_typed.exists():
+        files_to_bundle.append((py_typed, "src/locale_gate/py.typed"))
 
     for p in (project_root / "tests").rglob("*.py"):
         rel_posix = p.relative_to(project_root).as_posix()
         files_to_bundle.append((p, rel_posix))
 
     for p in (project_root / "scripts").glob("*.py"):
+        rel_posix = p.relative_to(project_root).as_posix()
+        files_to_bundle.append((p, rel_posix))
+    for p in (project_root / "scripts").glob("*.ps1"):
         rel_posix = p.relative_to(project_root).as_posix()
         files_to_bundle.append((p, rel_posix))
 
@@ -258,11 +287,35 @@ def create_evaluation_package(
                 }
             )
 
+    eval_env_file = (
+        project_root
+        / "artifacts"
+        / "evaluations"
+        / "eval_adversarial_20261104T105609Z_2a101b"
+        / "environment.json"
+    )
+    if eval_env_file.is_file():
+        recorded_env = json.loads(eval_env_file.read_text(encoding="utf-8"))
+        eval_environment: dict[str, Any] = {
+            "source_artifact": "artifacts/evaluations/eval_adversarial_20261104T105609Z_2a101b/environment.json",
+            "os_platform": recorded_env.get("os", platform.platform()),
+            "python_version": str(recorded_env.get("python_version", sys.version)).split()[0],
+            "llama_cpp_version": recorded_env.get("llama_cpp_version"),
+            "execution_scope": "Local loopback (127.0.0.1) only",
+        }
+    else:
+        eval_environment = {
+            "source_artifact": None,
+            "os_platform": platform.platform(),
+            "python_version": sys.version.split()[0],
+            "sqlite_version": sqlite3.sqlite_version,
+            "execution_scope": "Local loopback (127.0.0.1) only",
+        }
+
     archive_manifest = {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "package_name": "localegate_research_validation_1.0_evaluation_package",
         "created_at_utc": datetime.now(UTC).isoformat(),
-        "project_version": "0.1.0",
+        "project_version": _read_project_version(project_root),
         "git_provenance": git_prov,
         "packaging_environment": {
             "os_platform": platform.platform(),
@@ -271,12 +324,7 @@ def create_evaluation_package(
             "python_lockfile_sha256": _compute_sha256(uv_lock) if uv_lock.exists() else None,
             "frontend_lockfile_sha256": _compute_sha256(pkg_lock) if pkg_lock.exists() else None,
         },
-        "evaluation_environment": {
-            "os_platform": "Windows 11 x86_64",
-            "python_version": "3.12.15",
-            "sqlite_version": "3.53.1",
-            "execution_scope": "Local loopback (127.0.0.1) only",
-        },
+        "evaluation_environment": eval_environment,
         "dataset_disclosure_policy": {
             "public_datasets": [
                 "data/benchmark-v1 (600 cases)",

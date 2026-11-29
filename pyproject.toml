@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "locale-gate"
-version = "0.1.0"
+version = "0.1.1"
 description = "Evidence-backed, deterministic locale-aware execution boundary for structured LLM tool calls (Croatian/EU & English reference implementation)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -99,7 +99,3 @@ markers = [
 [tool.coverage.run]
 source = ["locale_gate"]
 branch = true
-omit = [
-  "src/locale_gate/cli/*",
-  "src/locale_gate/api/*",
-]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 from locale_gate.contracts.enums import (
@@ -90,14 +91,15 @@ def _conventional_number_extract(raw: str, locale: str | None = None) -> tuple[s
         return ("0.00", currency)
     num_token = m.group(0).strip()
 
-    # Try Babel CLDR locale-aware parsing if locale is provided
+    # Try Babel CLDR locale-aware parsing if locale is provided (preserving Decimal precision)
     if locale:
         try:
             import babel.numbers
 
             b_loc = locale.replace("-", "_")
             dec = babel.numbers.parse_decimal(num_token, locale=b_loc)
-            return (f"{float(dec):.2f}", currency)
+            minor_units = 0 if currency == "JPY" else 2
+            return (f"{dec:.{minor_units}f}", currency)
         except Exception:
             pass
 
@@ -167,6 +169,25 @@ def _conventional_date_extract(raw: str, locale: str | None, ref_year: int = 202
             d, m = (n1, n2) if n2 <= 12 else (n2, n1)
         return f"{y:04d}-{m:02d}-{d:02d}"
     return f"{ref_year:04d}-01-01"
+
+
+def _conventional_add_duration(start_iso: str, duration_raw: str) -> str:
+    """Compute end_iso from start_iso + conventional regex duration (hours/minutes)."""
+    s = duration_raw.strip().lower()
+    total_minutes = 0
+    h_m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:h|hr|hrs|hour|hours|sat|sata|sati)\b", s)
+    if h_m:
+        total_minutes += round(float(h_m.group(1).replace(",", ".")) * 60)
+    m_m = re.search(r"(\d+)\s*(?:m|min|mins|minute|minutes|minuta|minute|minutu)\b", s)
+    if m_m:
+        total_minutes += int(m_m.group(1))
+    if total_minutes <= 0:
+        return start_iso
+    try:
+        dt = datetime.fromisoformat(start_iso)
+        return (dt + timedelta(minutes=total_minutes)).isoformat()
+    except ValueError:
+        return start_iso
 
 
 def _naive_datetime_extract(raw: str, tz: str | None, ref_year: int = 2026) -> str:
@@ -455,15 +476,18 @@ class SchemaOnlyBaselinePipeline:
                 context.timezone,
                 ref_year=ref_year,
             )
-            end_iso = (
-                _naive_datetime_extract(
+            if "end_datetime" in proposal.fields:
+                end_iso = _naive_datetime_extract(
                     proposal.fields["end_datetime"].evidence.quote,
                     context.timezone,
                     ref_year=ref_year,
                 )
-                if "end_datetime" in proposal.fields
-                else start_iso
-            )
+            elif "duration" in proposal.fields:
+                end_iso = _conventional_add_duration(
+                    start_iso, proposal.fields["duration"].evidence.quote
+                )
+            else:
+                end_iso = start_iso
             canonical_args = {
                 "title": proposal.fields["title"].evidence.quote.strip(),
                 "start_datetime": start_iso,
@@ -630,15 +654,18 @@ class StrongConventionalBaselinePipeline:
                 context.timezone,
                 ref_year=ref_year,
             )
-            end_iso = (
-                _naive_datetime_extract(
+            if "end_datetime" in proposal.fields:
+                end_iso = _naive_datetime_extract(
                     proposal.fields["end_datetime"].evidence.quote,
                     context.timezone,
                     ref_year=ref_year,
                 )
-                if "end_datetime" in proposal.fields
-                else start_iso
-            )
+            elif "duration" in proposal.fields:
+                end_iso = _conventional_add_duration(
+                    start_iso, proposal.fields["duration"].evidence.quote
+                )
+            else:
+                end_iso = start_iso
             canonical_args = {
                 "title": proposal.fields["title"].evidence.quote.strip(),
                 "start_datetime": start_iso,
@@ -684,7 +711,19 @@ class LocaleParserNoEvidenceAblationPipeline:
         raw_payload: str | dict[str, Any],
     ) -> GateResult:
         # Build a synthetic context whose text concatenates the proposed quotes so Stage 3 never rejects
-        data = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        if isinstance(raw_payload, str):
+            try:
+                data = json.loads(raw_payload)
+            except json.JSONDecodeError as exc:
+                return ModelErrorGateResult(
+                    request_id=context.request_id,
+                    proposal_id=f"ab1_{uuid.uuid4().hex[:16]}",
+                    audit_correlation_id=f"corr_{uuid.uuid4().hex[:16]}",
+                    reason_code=ReasonCode.MODEL_INVALID_JSON,
+                    message=f"Invalid JSON in Ab1 ablation: {exc.msg}",
+                )
+        else:
+            data = raw_payload
         if isinstance(data, dict) and isinstance(data.get("fields"), dict):
             synthetic_parts = [context.text]
             for f_val in data["fields"].values():
@@ -692,9 +731,10 @@ class LocaleParserNoEvidenceAblationPipeline:
                     q = str(f_val["evidence"].get("quote") or "")
                     if q and q not in context.text:
                         synthetic_parts.append(q)
+            synthetic_text = " | ".join(synthetic_parts)[:8192]
             synthetic_ctx = TrustedRequestContext(
                 request_id=context.request_id,
-                text=" | ".join(synthetic_parts),
+                text=synthetic_text,
                 locale=context.locale,
                 timezone=context.timezone,
                 reference_datetime=context.reference_datetime,
@@ -725,7 +765,19 @@ class EvidenceOnlyNaiveParserAblationPipeline:
     ) -> GateResult:
         prop_id = f"ab2_{uuid.uuid4().hex[:16]}"
         corr_id = f"corr_{uuid.uuid4().hex[:16]}"
-        data = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        if isinstance(raw_payload, str):
+            try:
+                data = json.loads(raw_payload)
+            except json.JSONDecodeError as exc:
+                return ModelErrorGateResult(
+                    request_id=context.request_id,
+                    proposal_id=prop_id,
+                    audit_correlation_id=corr_id,
+                    reason_code=ReasonCode.MODEL_INVALID_JSON,
+                    message=f"Invalid JSON in Ab2 ablation: {exc.msg}",
+                )
+        else:
+            data = raw_payload
         try:
             proposal = ActionProposal.model_validate(data)
         except Exception as exc:

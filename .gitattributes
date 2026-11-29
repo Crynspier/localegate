@@ -1,0 +1,5 @@
+# Pin line endings for hash-pinned benchmark datasets and prompt templates
+# so raw-byte SHA-256 digests match identically across Windows, Linux, and macOS.
+data/**/*.jsonl text eol=crlf
+prompts/*.txt text eol=crlf
+scripts/*.ps1 text eol=crlf

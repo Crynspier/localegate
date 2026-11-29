@@ -19,23 +19,24 @@ Verify the binary and model header using the LocaleGate CLI:
 
 ```powershell
 uv run locale-gate doctor
-uv run locale-gate model inspect --compute-hash
+uv run locale-gate model inspect
 ```
 
 ## Starting the Local Loopback Inference Server
 
-Run `llama-server.exe` bound strictly to `127.0.0.1:8080` with `--jinja` enabled and a 4096-token context window suitable for 16 GB RAM:
+Run `llama-server.exe` bound strictly to `127.0.0.1:8080` with `--jinja` enabled, `--reasoning off`, and a 4096-token context window suitable for 16 GB RAM:
 
 ```powershell
 llama-server `
-  --model ".\Qwen3.5-4B-Q4_K_M.gguf" `
+  --model ".\models\Qwen3.5-4B-Q4_K_M.gguf" `
   --alias "local-qwen35-4b-q4km" `
   --host 127.0.0.1 `
   --port 8080 `
   --ctx-size 4096 `
   --parallel 1 `
   --n-gpu-layers 0 `
-  --jinja
+  --jinja `
+  --reasoning off
 ```
 
 Then run the 5-case mandatory preflight check:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -42,11 +43,43 @@ class UntrustedJSONBoundsError(ValueError):
     """Raised when an untrusted JSON payload exceeds byte size, depth, or key count limits (§5.1)."""
 
 
+def _check_raw_json_nesting_depth(raw_json: str, max_depth: int) -> None:
+    """Scan raw JSON text for nesting depth before json.loads() to prevent RecursionError DoS."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw_json:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+                if depth > max_depth:
+                    raise UntrustedJSONBoundsError(
+                        f"JSON nesting depth {depth} exceeds maximum allowed depth {max_depth}."
+                    )
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise UntrustedJSONBoundsError(f"Non-standard JSON constant {constant!r} is forbidden.")
+
+
 def _check_json_depth_and_size(obj: Any, current_depth: int, max_depth: int) -> int:
     if current_depth > max_depth:
         raise UntrustedJSONBoundsError(
             f"JSON nesting depth {current_depth} exceeds maximum allowed depth {max_depth}."
         )
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        raise UntrustedJSONBoundsError(f"Non-finite float value {obj!r} is forbidden.")
     total_items = 0
     if isinstance(obj, dict):
         total_items += len(obj)
@@ -59,6 +92,31 @@ def _check_json_depth_and_size(obj: Any, current_depth: int, max_depth: int) -> 
     return total_items
 
 
+def validate_untrusted_json_value(
+    parsed: Any,
+    *,
+    max_bytes: int = 32768,
+    max_depth: int = 8,
+    max_total_items: int = 128,
+) -> Any:
+    """Enforce depth, item count, finite-float, and byte-size bounds on an already-parsed object."""
+    total_items = _check_json_depth_and_size(parsed, 1, max_depth)
+    if total_items > max_total_items:
+        raise UntrustedJSONBoundsError(
+            f"Untrusted JSON item count ({total_items}) exceeds limit ({max_total_items})."
+        )
+    try:
+        serialized = json.dumps(parsed, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise UntrustedJSONBoundsError(f"Invalid untrusted JSON payload: {exc}") from exc
+    raw_bytes = len(serialized.encode("utf-8", errors="replace"))
+    if raw_bytes > max_bytes:
+        raise UntrustedJSONBoundsError(
+            f"Untrusted JSON payload size ({raw_bytes} bytes) exceeds limit ({max_bytes} bytes)."
+        )
+    return parsed
+
+
 def parse_strict_untrusted_json(
     raw_json: str,
     *,
@@ -66,12 +124,14 @@ def parse_strict_untrusted_json(
     max_depth: int = 8,
     max_total_items: int = 128,
 ) -> Any:
-    """Parse untrusted JSON string rejecting duplicate keys, oversized payloads, and deep nesting."""
+    """Parse untrusted JSON string rejecting duplicate keys, oversized payloads, NaN/Inf, and deep nesting."""
     raw_bytes = len(raw_json.encode("utf-8", errors="replace"))
     if raw_bytes > max_bytes:
         raise UntrustedJSONBoundsError(
             f"Untrusted JSON payload size ({raw_bytes} bytes) exceeds limit ({max_bytes} bytes)."
         )
+
+    _check_raw_json_nesting_depth(raw_json, max_depth)
 
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -81,7 +141,11 @@ def parse_strict_untrusted_json(
             out[k] = v
         return out
 
-    parsed = json.loads(raw_json, object_pairs_hook=_reject_duplicate_keys)
+    parsed = json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_json_constant,
+    )
     total_items = _check_json_depth_and_size(parsed, 1, max_depth)
     if total_items > max_total_items:
         raise UntrustedJSONBoundsError(
@@ -125,7 +189,7 @@ class TrustedRequestContext(BaseModel):
             return None
         try:
             ZoneInfo(v)
-        except ZoneInfoNotFoundError as exc:
+        except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError(f"Unknown IANA timezone: {v}") from exc
         return v
 
@@ -318,8 +382,9 @@ GateResult = Annotated[
 GateResultAdapter: TypeAdapter[GateResult] = TypeAdapter(GateResult)  # type: ignore[arg-type]
 
 
-def action_proposal_json_schema() -> dict[str, Any]:
+def action_proposal_json_schema(allowed_tools: tuple[str, ...] | None = None) -> dict[str, Any]:
     """Return strict JSON Schema for structured model proposal extraction."""
+    tool_enum = list(allowed_tools) if allowed_tools else ["submit_expense", "schedule_event"]
     return {
         "type": "object",
         "additionalProperties": False,
@@ -338,7 +403,7 @@ def action_proposal_json_schema() -> dict[str, Any]:
             },
             "tool_name": {
                 "anyOf": [
-                    {"type": "string", "enum": ["submit_expense", "schedule_event"]},
+                    {"type": "string", "enum": tool_enum},
                     {"type": "null"},
                 ]
             },
@@ -358,6 +423,12 @@ def action_proposal_json_schema() -> dict[str, Any]:
                                 "context_excerpt": {
                                     "anyOf": [
                                         {"type": "string", "maxLength": 320},
+                                        {"type": "null"},
+                                    ]
+                                },
+                                "role_evidence": {
+                                    "anyOf": [
+                                        {"type": "string", "maxLength": 240},
                                         {"type": "null"},
                                     ]
                                 },

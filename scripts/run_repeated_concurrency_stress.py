@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import json
 import multiprocessing
+import platform
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -46,7 +47,7 @@ def _stress_barrier_worker(
     except Exception as exc:
         return {
             "status": "BARRIER_TIMEOUT",
-            "is_replay": False,
+            "is_replay": None,
             "record_id": None,
             "error": str(exc),
         }
@@ -111,11 +112,13 @@ def run_concurrency_stress_suite(
     start_time_utc = datetime.now(UTC).isoformat()
     t_start = time.perf_counter()
 
-    manager = multiprocessing.Manager()
     summaries: list[WorkerCountSummary] = []
     all_round_results: list[RoundResult] = []
 
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+    with (
+        multiprocessing.Manager() as manager,
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir,
+    ):
         for workers in worker_counts:
             print(
                 f"\n[Worker Count: {workers}] Running {repetitions_per_count} barrier-synchronized rounds..."
@@ -195,12 +198,24 @@ def run_concurrency_stress_suite(
                     round_lat = (round_t1 - round_t0) * 1000.0
                     round_latencies.append(round_lat)
 
-                    if round_errors:
-                        count_errors += len(round_errors)
-                        print(f"  [Round {round_idx}] Encountered errors: {round_errors}")
+                    barrier_timeouts = [r for r in results if r.get("status") == "BARRIER_TIMEOUT"]
+                    if round_errors or barrier_timeouts:
+                        count_errors += len(round_errors) + len(barrier_timeouts)
+                        print(
+                            f"  [Round {round_idx}] Encountered errors: "
+                            f"exceptions={round_errors}, timeouts={len(barrier_timeouts)}"
+                        )
 
-                    initials = [r for r in results if r.get("is_replay") is False]
-                    replays = [r for r in results if r.get("is_replay") is True]
+                    initials = [
+                        r
+                        for r in results
+                        if r.get("status") != "BARRIER_TIMEOUT" and r.get("is_replay") is False
+                    ]
+                    replays = [
+                        r
+                        for r in results
+                        if r.get("status") != "BARRIER_TIMEOUT" and r.get("is_replay") is True
+                    ]
                     record_ids = {r.get("record_id") for r in results if r.get("record_id")}
 
                     count_initial += len(initials)
@@ -214,7 +229,8 @@ def run_concurrency_stress_suite(
                     # Verify database rows for this proposal
                     # At the end of round, exactly round_idx total rows committed
                     state = store.get_simulated_state()
-                    assert state["counts"]["expenses"] == round_idx
+                    actual_db_rows = state["counts"]["expenses"]
+                    assert actual_db_rows == round_idx
 
                     # Check audit integrity
                     valid_chain, _ = store.verify_audit_chain()
@@ -228,11 +244,11 @@ def run_concurrency_stress_suite(
                         initial_executions=len(initials),
                         idempotent_replays=len(replays),
                         unique_record_ids=len(record_ids),
-                        database_records_committed=1,
+                        database_records_committed=len(record_ids),
                         duplicate_commits=duplicate_in_round,
                         audit_chain_valid=valid_chain,
                         round_latency_ms=round_lat,
-                        error_count=len(round_errors),
+                        error_count=len(round_errors) + len(barrier_timeouts),
                     )
                     all_round_results.append(r_res)
 
@@ -293,6 +309,16 @@ def run_concurrency_stress_suite(
             json.dump(report_dict, f, indent=2)
         print(f"\nSaved structured JSON report: {output_json_path}")
 
+    total_rounds = len(all_round_results)
+    total_attempts_all = sum(s.total_attempts for s in summaries)
+    total_init_all = sum(s.total_initial_executions for s in summaries)
+    total_replays_all = sum(s.total_idempotent_replays for s in summaries)
+    total_dups_all = sum(s.total_duplicate_commits for s in summaries)
+    total_errors_all = sum(s.total_errors for s in summaries)
+    all_chains_ok = all(s.audit_chain_valid_all_rounds for s in summaries)
+    tiers_str = ", ".join(str(w) for w in worker_counts)
+    host_os = platform.platform()
+
     # Generate Markdown Report
     md_content = f"""# LocaleGate: Repeated Barrier Concurrency Stress Experiment Report
 
@@ -300,26 +326,26 @@ def run_concurrency_stress_suite(
 **Experiment:** Repeated Barrier-Synchronized Multi-Process Concurrency (P1.7 & Milestone 1.0)  
 **Date:** {datetime.now(UTC).strftime("%d %B %Y")}  
 **Total Wall Clock Time:** {total_wall_clock_s:.2f}s  
-**Tested Concurrency Tiers:** {", ".join(str(w) for w in worker_counts)} workers  
+**Tested Concurrency Tiers:** {tiers_str} workers  
 **Repetitions per Tier:** {repetitions_per_count} repetitions  
-**Total Contending Attempts:** {sum(s.total_attempts for s in summaries):,} independent OS process executions  
+**Total Contending Attempts:** {total_attempts_all:,} independent OS process executions  
 
 ---
 
 ## 1. Executive Summary & Verification of Invariants
 
-To evaluate transactional isolation under simultaneous barrier-released contention, we executed **{repetitions_per_count} consecutive repetitions** across **4, 8, and 16 concurrent operating system processes** (300 total rounds; {sum(s.total_attempts for s in summaries):,} total execution attempts).
+To evaluate transactional isolation under simultaneous barrier-released contention, we executed **{repetitions_per_count} consecutive repetitions** across **{tiers_str} concurrent operating system processes** ({total_rounds} total rounds; {total_attempts_all:,} total execution attempts).
 
 All worker processes were synchronized via `multiprocessing.Barrier`, releasing all contending processes to immediately execute `confirm_and_execute` against disk-backed SQLite with `PRAGMA busy_timeout=5000` and `BEGIN IMMEDIATE` transaction acquisition.
 
 ### Invariant Verification Results
 
-Across all {sum(s.total_attempts for s in summaries):,} execution attempts across all 300 rounds:
-1. **Initial Executions:** Exactly 1 initial execution per round ({sum(s.total_initial_executions for s in summaries)} / {len(all_round_results)} rounds, 100.0%).
-2. **Idempotent Replays:** Exactly $W-1$ workers in each round were authenticated and returned as idempotent replays ({sum(s.total_idempotent_replays for s in summaries)} / {sum(s.total_attempts for s in summaries) - len(all_round_results)} replays, 100.0%).
-3. **Database Records Committed:** Exactly 1 simulated row per round; **zero duplicate commits** observed across any process tier ({sum(s.total_duplicate_commits for s in summaries)} duplicate mutations).
-4. **Audit Chain Cryptographic Integrity:** 100.0% tamper-evident audit verification (`valid_chain=True`) with complete SHA-256 state tracking.
-5. **Errors & Deadlocks:** 0 timeouts, 0 database lock exceptions, 0 unhandled errors.
+Across all {total_attempts_all:,} execution attempts across all {total_rounds} rounds:
+1. **Initial Executions:** {total_init_all} / {total_rounds} rounds.
+2. **Idempotent Replays:** {total_replays_all} / {max(0, total_attempts_all - total_rounds)} expected replays.
+3. **Database Records Committed:** {total_dups_all} duplicate mutations observed across all process tiers.
+4. **Audit Chain Cryptographic Integrity:** {"100.0% valid (valid_chain=True)" if all_chains_ok else "FAILURE DETECTED (valid_chain=False)"}.
+5. **Errors & Timeouts:** {total_errors_all} total errors/timeouts observed.
 
 ---
 
@@ -337,12 +363,12 @@ Across all {sum(s.total_attempts for s in summaries):,} execution attempts acros
             f"{s.round_latency_p50_ms:.1f} | {s.round_latency_p95_ms:.1f} |\n"
         )
 
-    md_content += """
+    md_content += f"""
 ---
 
 ## 3. Methodological Note on Operating System Scheduling
 
-While `multiprocessing.Barrier` guarantees that all participating processes reach the synchronization point before any process is released, execution contention at the database layer is governed by the operating system kernel scheduler (`Windows NT kernel`). Describing this phenomenon as **simultaneous barrier-released contention** accurately reflects the physical execution model: processes contend for the exclusive `BEGIN IMMEDIATE` lock within millisecond windows as scheduled by the OS, and SQLite transaction serialization reliably enforces single-writer mutual exclusion with zero race conditions.
+While `multiprocessing.Barrier` guarantees that all participating processes reach the synchronization point before any process is released, execution contention at the database layer is governed by the operating system kernel scheduler (`{host_os}`). Describing this phenomenon as **simultaneous barrier-released contention** accurately reflects the physical execution model: processes contend for the exclusive `BEGIN IMMEDIATE` lock within millisecond windows as scheduled by the OS, and SQLite transaction serialization reliably enforces single-writer mutual exclusion.
 """
 
     if output_md_path:

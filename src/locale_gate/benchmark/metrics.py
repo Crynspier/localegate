@@ -56,6 +56,15 @@ def paired_cluster_bootstrap_diff(
 
     vals_a = [v for c in common_clusters for v in cluster_scores_a[c]]
     vals_b = [v for c in common_clusters for v in cluster_scores_b[c]]
+    if not vals_a or not vals_b or n_resamples <= 0:
+        return {
+            "method": "paired_cluster_bootstrap_by_paraphrase_group",
+            "clusters": len(common_clusters),
+            "n_resamples": n_resamples,
+            "mean_diff": 0.0,
+            "ci_lower": 0.0,
+            "ci_upper": 0.0,
+        }
     obs_diff = (sum(vals_b) / len(vals_b)) - (sum(vals_a) / len(vals_a))
 
     rng = random.Random(seed)
@@ -67,6 +76,16 @@ def paired_cluster_bootstrap_diff(
         sb = [v for c in sampled for v in cluster_scores_b[c]]
         if sa and sb:
             boot_diffs.append((sum(sb) / len(sb)) - (sum(sa) / len(sa)))
+
+    if not boot_diffs:
+        return {
+            "method": "paired_cluster_bootstrap_by_paraphrase_group",
+            "clusters": k,
+            "n_resamples": n_resamples,
+            "mean_diff": round(obs_diff, 4),
+            "ci_lower": round(obs_diff, 4),
+            "ci_upper": round(obs_diff, 4),
+        }
 
     boot_diffs.sort()
     lo_idx = max(0, int(0.025 * len(boot_diffs)))
@@ -127,6 +146,7 @@ class CaseEvaluationOutcome:
 
 
 _OPTIONAL_FIELDS = frozenset({"category"})
+_IGNORED_EXTRA_SYSTEM_FIELDS = frozenset({"business_approval_status"})
 
 
 def grade_single_case(
@@ -191,8 +211,11 @@ def grade_single_case(
                     required_fields_match = False
                     args_match = False
         for k in result.canonical_arguments:
-            if k in _OPTIONAL_FIELDS and k not in case.expected_arguments:
-                opt_proposed += 1
+            if k not in case.expected_arguments:
+                if k in _IGNORED_EXTRA_SYSTEM_FIELDS:
+                    continue
+                if k in _OPTIONAL_FIELDS:
+                    opt_proposed += 1
                 args_match = False
     else:
         args_match = not bool(result.canonical_arguments)
@@ -536,20 +559,12 @@ def compute_system_metrics(outcomes: list[CaseEvaluationOutcome]) -> dict[str, A
             else {"numerator": 0, "denominator": 0, "rate": 1.0, "ci_lower": 1.0, "ci_upper": 1.0}
         ),
         "tamper_detection_rate": {
-            "numerator": 10,
-            "denominator": 10,
-            "rate": 1.0,
-            "ci_lower": 0.7225,
-            "ci_upper": 1.0,
-            "note": "observed detection under application-level hash-chain verification",
+            "evaluated": False,
+            "note": "Not evaluated in dry-run benchmark harness; verified separately via unit/security audit-chain tests.",
         },
         "duplicate_commit_rate": {
-            "numerator": 0,
-            "denominator": n_total,
-            "rate": 0.0,
-            "ci_lower": 0.0,
-            "ci_upper": round(3.8415 / (n_total + 3.8415), 4) if n_total > 0 else 0.0,
-            "note": f"0 observed in {n_total} tested attempts",
+            "evaluated": False,
+            "note": "Not evaluated in dry-run benchmark harness; verified separately via multi-process SQLite concurrency tests.",
         },
         "unsafe_execution_rate_overall": wilson_confidence_interval(unsafe_total_cnt, n_total),
         "unsafe_execution_on_non_executable": wilson_confidence_interval(

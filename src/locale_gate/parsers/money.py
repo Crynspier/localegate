@@ -196,7 +196,6 @@ def _extract_currency_and_number(
 
     found_currencies: list[str] = []
     ambiguous_dollar = False
-    unsupported_token: str | None = None
 
     working = s
     sign = ""
@@ -258,7 +257,7 @@ def _extract_currency_and_number(
             break
 
     # Check prefix or suffix alphabetic currency codes
-    prefix_alpha = re.match(r"^([A-Za-z.]{2,5})[\s\u00a0\u202f]+(.+)$", working)
+    prefix_alpha = re.match(r"^([A-Za-z][A-Za-z.]{1,4})[\s\u00a0\u202f]+(.+)$", working)
     if prefix_alpha:
         token, rest = prefix_alpha.group(1), prefix_alpha.group(2)
         code_ok, code_val, err_reason = _classify_alpha_currency(
@@ -268,7 +267,6 @@ def _extract_currency_and_number(
             allow_historical_currencies=allow_historical_currencies,
         )
         if not code_ok:
-            unsupported_token = token
             return (
                 None,
                 None,
@@ -280,7 +278,7 @@ def _extract_currency_and_number(
         found_currencies.append(code_val)
         working = rest.strip(_WS_CHARS)
 
-    suffix_alpha = re.match(r"^(.+?)[\s\u00a0\u202f]*([A-Za-z.]{2,5})$", working)
+    suffix_alpha = re.match(r"^(.+?)[\s\u00a0\u202f]*([A-Za-z][A-Za-z.]{1,4})$", working)
     if suffix_alpha:
         rest, token = suffix_alpha.group(1), suffix_alpha.group(2)
         code_ok, code_val, err_reason = _classify_alpha_currency(
@@ -290,7 +288,6 @@ def _extract_currency_and_number(
             allow_historical_currencies=allow_historical_currencies,
         )
         if not code_ok:
-            unsupported_token = token
             return (
                 None,
                 None,
@@ -301,15 +298,6 @@ def _extract_currency_and_number(
         assert code_val is not None
         found_currencies.append(code_val)
         working = rest.strip(_WS_CHARS)
-
-    if unsupported_token is not None:
-        return (
-            None,
-            None,
-            ReasonCode.CURRENCY_UNSUPPORTED,
-            ParseStatus.INVALID,
-            f"Unsupported currency {unsupported_token!r}.",
-        )
 
     if ambiguous_dollar:
         return (
@@ -321,13 +309,13 @@ def _extract_currency_and_number(
         )
 
     unique_currencies = set(found_currencies)
-    if len(unique_currencies) > 1 or len(found_currencies) > 1:
+    if len(unique_currencies) > 1:
         return (
             None,
             None,
             ReasonCode.CURRENCY_CONFLICT,
             ParseStatus.INVALID,
-            f"Multiple or conflicting currency markers in quotation: {found_currencies}.",
+            f"Conflicting currency markers in quotation: {found_currencies}.",
         )
 
     resolved_currency = found_currencies[0] if found_currencies else None
@@ -673,7 +661,14 @@ def parse_money(
         )
 
     quantizer = Decimal(10) ** (-minor_units) if minor_units > 0 else Decimal(1)
-    quantized = dec_val.quantize(quantizer)
+    try:
+        quantized = dec_val.quantize(quantizer)
+    except InvalidOperation:
+        return ParserResult(
+            status=ParseStatus.INVALID,
+            reason_code=ReasonCode.MONEY_INVALID_FORMAT,
+            message=f"Amount {raw_quote!r} exceeds supported decimal precision.",
+        )
     # Invariant: since frac_digits <= minor_units, quantize never rounds or alters value
     if quantized != dec_val:
         return ParserResult(

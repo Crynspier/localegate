@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -81,19 +82,23 @@ KNOWN_LOCAL_MODELS: dict[str, LocalGGUFSpec] = {
 
 
 def resolve_known_model_spec(selector: str | None) -> LocalGGUFSpec | None:
-    """Resolve a model key, alias, or filename to a LocalGGUFSpec."""
+    """Resolve a model key, alias, or exact filename to a LocalGGUFSpec."""
     if not selector:
         return KNOWN_LOCAL_MODELS["qwen35-q4km"]
     cleaned = selector.strip().lower()
+    cleaned_name = Path(cleaned).name
     for spec in KNOWN_LOCAL_MODELS.values():
-        if cleaned in {
-            spec.key.lower(),
-            spec.filename.lower(),
-            spec.path_alias.lower(),
-            spec.model_family.lower(),
-        }:
-            return spec
-        if cleaned in spec.key.lower() or cleaned in spec.filename.lower():
+        if (
+            cleaned
+            in {
+                spec.key.lower(),
+                spec.filename.lower(),
+                Path(spec.filename).stem.lower(),
+                spec.path_alias.lower(),
+                spec.model_family.lower(),
+            }
+            or cleaned_name == spec.filename.lower()
+        ):
             return spec
     return None
 
@@ -101,7 +106,7 @@ def resolve_known_model_spec(selector: str | None) -> LocalGGUFSpec | None:
 class AppSettings(BaseModel):
     """Application-level runtime settings."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     bind_host: str = Field(default="127.0.0.1")
     port: int = Field(default=8765, ge=1024, le=65535)
@@ -126,7 +131,7 @@ class AppSettings(BaseModel):
 class ModelProfileConfig(BaseModel):
     """Sampling and thinking profile for local model runs."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     name: str
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -212,7 +217,7 @@ DEFAULT_MODEL_PROFILES: dict[str, ModelProfileConfig] = {
 class ModelSettings(BaseModel):
     """Local llama.cpp GGUF model runtime configuration."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     provider: str = Field(default="llama_cpp")
     base_url: str = Field(default="http://127.0.0.1:8080/v1")
@@ -303,7 +308,7 @@ class ModelSettings(BaseModel):
 class LoggingSettings(BaseModel):
     """Privacy-first logging and export settings."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     store_raw_user_text: bool = Field(default=False)
     store_raw_model_output: bool = Field(default=False)
@@ -381,8 +386,13 @@ def load_settings(yaml_path: Path | None = None) -> Settings:
 
     settings = Settings(**data)
 
-    # Apply convenience flat environment variables if present
-    env_map: list[tuple[str, Any]] = [
+    # Merge flat keys from .env (if present) with os.environ taking precedence
+    dotenv_map: dict[str, str | None] = {}
+    env_file = Path(".env")
+    if env_file.is_file():
+        dotenv_map = dotenv_values(env_file)
+
+    env_map: list[tuple[str, tuple[str, str, Any]]] = [
         ("LOCALE_GATE_BIND_HOST", ("app", "bind_host", str)),
         ("LOCALE_GATE_PORT", ("app", "port", int)),
         ("LOCALE_GATE_DEFAULT_LOCALE", ("app", "default_locale", str)),
@@ -392,8 +402,15 @@ def load_settings(yaml_path: Path | None = None) -> Settings:
             ("app", "require_confirmation_for_writes", _parse_bool),
         ),
         ("LOCALE_GATE_DRY_RUN_DEFAULT", ("app", "dry_run_by_default", _parse_bool)),
+        ("LOCALE_GATE_ALLOW_NON_LOOPBACK_BIND", ("app", "allow_non_loopback_bind", _parse_bool)),
+        ("LOCALE_GATE_CONFIRMATION_TTL_SECONDS", ("app", "confirmation_ttl_seconds", int)),
+        ("LOCALE_GATE_MAX_REQUEST_BODY_BYTES", ("app", "max_request_body_bytes", int)),
         ("LOCALE_GATE_DB_URL", ("app", "db_url", str)),
+        ("LOCALE_GATE_ARTIFACTS_DIR", ("app", "artifacts_dir", str)),
+        ("LOCALE_GATE_DATA_DIR", ("app", "data_dir", str)),
+        ("LOCALE_GATE_PROMPTS_DIR", ("app", "prompts_dir", str)),
         ("LOCALE_GATE_LLAMA_BASE_URL", ("model", "base_url", str)),
+        ("LOCALE_GATE_ALLOW_NON_LOOPBACK_URL", ("model", "allow_non_loopback_url", _parse_bool)),
         ("LOCALE_GATE_MODEL_PATH", ("model", "model_path", str)),
         ("LOCALE_GATE_LLAMA_SERVER_BIN", ("model", "llama_server_bin", str)),
         ("LOCALE_GATE_CONTEXT_SIZE", ("model", "context_size", int)),
@@ -402,6 +419,7 @@ def load_settings(yaml_path: Path | None = None) -> Settings:
         ("LOCALE_GATE_ENABLE_THINKING", ("model", "enable_thinking", _parse_bool)),
         ("LOCALE_GATE_REQUEST_TIMEOUT_SECONDS", ("model", "request_timeout_seconds", float)),
         ("LOCALE_GATE_MAX_OUTPUT_TOKENS", ("model", "max_output_tokens", int)),
+        ("LOCALE_GATE_ACTIVE_PROFILE", ("model", "active_profile", str)),
         ("LOCALE_GATE_STORE_RAW_USER_TEXT", ("logging", "store_raw_user_text", _parse_bool)),
         ("LOCALE_GATE_STORE_RAW_MODEL_OUTPUT", ("logging", "store_raw_model_output", _parse_bool)),
         (
@@ -411,6 +429,8 @@ def load_settings(yaml_path: Path | None = None) -> Settings:
     ]
     for env_key, (section, attr, converter) in env_map:
         raw_val = os.environ.get(env_key)
+        if raw_val is None:
+            raw_val = dotenv_map.get(env_key)
         if raw_val is not None and raw_val != "":
             section_obj = getattr(settings, section)
             setattr(section_obj, attr, converter(raw_val))

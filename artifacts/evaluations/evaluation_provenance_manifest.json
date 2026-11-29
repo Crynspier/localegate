@@ -1,11 +1,11 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "manifest_name": "LocaleGate Research Validation 1.0 - Model & Dataset Provenance Manifest",
   "generated_at_utc": "2026-11-04T12:30:00Z",
+  "reconciled_at_utc": "2026-11-29T19:30:00Z",
   "project_version": "0.1.0",
   "provenance_standards": {
     "deterministic_digest_algorithm": "SHA-256",
-    "unicode_normalization": "NFC",
+    "unicode_normalization": "EXACT_FIRST_THEN_NFC",
     "network_isolation": "Strictly loopback-only 127.0.0.1, zero external telemetry"
   },
   "datasets": {
@@ -13,7 +13,9 @@
       "path": "data/adversarial-v1/cases.jsonl",
       "version": "1.1.0",
       "case_count": 60,
-      "sha256": "22bb60d717bb883d37c4c7c72c087442a81a2f0a45256c1ce8f532876543c9e4",
+      "current_repo_sha256": "22bb60d717bb883d37c4c7c72c087442a81a2f0a45256c1ce8f532876543c9e4",
+      "historical_live_run_sha256": "60e91bd99dc058f76a1ef5e7d0fc00c276d253d7c6a7444c3cc75373be7be008",
+      "hash_reconciliation_note": "Live runs 2a101b and 4e4e91 executed against revision 60e91bd9... before post-evaluation metadata/dataset cleanup produced current_repo_sha256 22bb60d7... (CRLF-pinned via .gitattributes).",
       "locales": {
         "hr-HR": 30,
         "en-US": 15,
@@ -28,9 +30,11 @@
     },
     "benchmark_v1": {
       "path": "data/benchmark-v1/cases.jsonl",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "case_count": 600,
-      "sha256": "b535072ca516099cab49256f33892e3f46e9d50dd1d1e73668e011dfc511d734",
+      "current_repo_sha256": "b535072ca516099cab49256f33892e3f46e9d50dd1d1e73668e011dfc511d734",
+      "historical_oracle_run_sha256": "4978965f9a5cb1b9e2f7619b38b4df81906de4bebe7b6c9714ba3abb8eca3db3",
+      "hash_reconciliation_note": "Current benchmark-v1 (v1.1.0, CRLF-pinned via .gitattributes) hashes to b535072c... and passes 600/600 deterministic oracle validation.",
       "splits": {
         "dev": 120,
         "test": 480
@@ -45,8 +49,10 @@
   "prompts": {
     "proposal_v1": {
       "path": "prompts/proposal-v1.txt",
-      "version": "1.0.0",
-      "sha256": "e523762c989aed6fc34c989b40f9f9676a8c35c8ccbb4326c71fbeb278c81527"
+      "version": "proposal-v1",
+      "file_raw_sha256": "e523762c989aed6fc34c989b40f9f9676a8c35c8ccbb4326c71fbeb278c81527",
+      "stripped_text_sha256": "aa26fbfe6f3aa071fe9d8ff1a975588ef6df178f748febc922a1f700ee06be64",
+      "hash_note": "run.json records stripped_text_sha256 (adapter.py hashes read_text().strip()); file_raw_sha256 is the raw on-disk file digest."
     }
   },
   "runtime_and_tools": {
@@ -61,16 +67,17 @@
         "--port 8080",
         "--ctx-size 4096",
         "--parallel 1",
-        "--temp 0.0",
-        "--seed 42",
+        "--jinja",
         "--reasoning off",
         "--n-gpu-layers 0"
-      ]
+      ],
+      "sampling_seed": 20261103
     },
     "host_environment": {
       "os": "Windows 11 (10.0.26300-SP0 x86_64)",
       "python_version": "3.12.15",
-      "node_version": "v20.18.0",
+      "node_version_local": "v20.18.0",
+      "node_version_ci": "22",
       "uv_version": "0.9.x"
     }
   },

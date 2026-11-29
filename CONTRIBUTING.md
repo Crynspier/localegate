@@ -18,25 +18,26 @@ When contributing, keep these core constraints intact:
 ## Development Workflow
 
 ```powershell
-uv sync --dev
-uv run ruff check src tests
-uv run ruff format --check src tests
+uv sync --locked --all-extras
+uv run ruff check src tests scripts
+uv run ruff format --check src tests scripts
 uv run mypy src tests
-uv run pytest
+uv run pytest -m "not model_integration"
 ```
 
 For frontend changes in `web/`:
 
 ```powershell
-npm --prefix web install
+npm --prefix web ci
 npm --prefix web run lint
 npm --prefix web run typecheck
 npm --prefix web run test
 npm --prefix web run build
 ```
 
-For dataset changes in `data/benchmark-v1/`:
+For dataset changes in `data/`:
 
 ```powershell
 uv run locale-gate eval validate-dataset
+uv run locale-gate eval validate-dataset --adversarial
 ```

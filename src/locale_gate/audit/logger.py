@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ class JsonlAuditLogger:
     ) -> None:
         self.log_path = log_path
         self.store_raw_user_text = store_raw_user_text
+        self._lock = threading.Lock()
 
     def append_decision(
         self,
@@ -33,6 +35,21 @@ class JsonlAuditLogger:
     ) -> None:
         """Append one structured audit event line."""
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        diagnostics: list[dict[str, Any]] = []
+        for fd in result.field_diagnostics:
+            d = fd.model_dump()
+            if not self.store_raw_user_text:
+                d["raw_quote"] = None
+                d["context_excerpt"] = None
+                d["competing_candidates"] = []
+            diagnostics.append(d)
+
+        canonical_args = dict(result.canonical_arguments)
+        if not self.store_raw_user_text:
+            for text_key in ("title", "description"):
+                if text_key in canonical_args and canonical_args[text_key] is not None:
+                    canonical_args[text_key] = "[REDACTED]"
+
         record: dict[str, Any] = {
             "timestamp_utc": datetime.now(UTC).isoformat(),
             "audit_correlation_id": result.audit_correlation_id,
@@ -46,8 +63,8 @@ class JsonlAuditLogger:
             "confirmation_status": result.confirmation_status.value,
             "business_approval_status": result.business_approval_status.value,
             "action_digest": result.action_digest,
-            "canonical_arguments": result.canonical_arguments,
-            "field_diagnostics": [fd.model_dump() for fd in result.field_diagnostics],
+            "canonical_arguments": canonical_args,
+            "field_diagnostics": diagnostics,
         }
         if self.store_raw_user_text and request_text is not None:
             record["request_text"] = request_text
@@ -55,5 +72,5 @@ class JsonlAuditLogger:
             record["metadata"] = extra_metadata
 
         line = json.dumps(record, sort_keys=True, ensure_ascii=False)
-        with self.log_path.open("a", encoding="utf-8") as fh:
+        with self._lock, self.log_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")

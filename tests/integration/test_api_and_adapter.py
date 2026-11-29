@@ -264,14 +264,73 @@ class TestFastAPIEndToEnd:
         assert ds.json()["total"] == 300
         assert len(ds.json()["items"]) == 10
 
+        # 8. List requests strips consumed_token_sha256
+        reqs_list = client.get("/api/v1/requests")
+        assert reqs_list.status_code == 200
+        assert all("consumed_token_sha256" not in row for row in reqs_list.json()["items"])
+
+        # 9. Reject workflow on a second pending request
+        req2 = client.post(
+            "/api/v1/requests",
+            json={
+                "text": "Evidentiraj trošak od 45,00 € od 03.11.2026.",
+                "locale": "hr-HR",
+                "timezone": "Europe/Zagreb",
+                "reference_datetime": "2026-11-03T12:00:00+01:00",
+                "untrusted_proposal": {
+                    "contract_version": "1.0",
+                    "decision": "propose",
+                    "tool_name": "submit_expense",
+                    "fields": {
+                        "amount": {"evidence": {"quote": "45,00 €"}},
+                        "expense_date": {"evidence": {"quote": "03.11.2026."}},
+                    },
+                },
+            },
+        )
+        assert req2.status_code == 200
+        prop2 = req2.json()["proposal_id"]
+        rej = client.post(f"/api/v1/requests/{prop2}/reject")
+        assert rej.status_code == 200
+        assert rej.json()["confirmation_status"] == "rejected"
+
+        # 10. Server-enforced require_confirmation_for_writes blocks require_confirmation=False
+        bypass_resp = client.post(
+            "/api/v1/requests",
+            json={
+                "text": "Evidentiraj trošak od 45,00 € od 03.11.2026.",
+                "locale": "hr-HR",
+                "timezone": "Europe/Zagreb",
+                "require_confirmation": False,
+            },
+        )
+        assert bypass_resp.status_code == 403
+
+        # 11. Reset endpoint requires confirm_reset=True
+        bad_reset = client.post("/api/v1/reset", json={"confirm_reset": False})
+        assert bad_reset.status_code in {400, 422}
+        ok_reset = client.post("/api/v1/reset", json={"confirm_reset": True})
+        assert ok_reset.status_code == 200
+        assert client.get("/api/v1/simulated-state").json()["counts"]["expenses"] == 0
+
     def test_dataset_validation_and_gguf_header_inspection(self, tmp_path: Path) -> None:
         cases_path = Path("data/benchmark-v1/cases.jsonl")
         summary = validate_benchmark_dataset(cases_path)
         assert summary["valid"] is True
         assert summary["audited_cases"] == 600
 
-        local_gguf = Path("Qwen3.5-4B-Q4_K_M.gguf")
-        if local_gguf.is_file():
+        local_gguf = next(
+            (
+                p
+                for p in (
+                    Path("models/Qwen3.5-4B-Q4_K_M.gguf"),
+                    Path("Qwen3.5-4B-Q4_K_M.gguf"),
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+        if local_gguf is not None:
             manifest = inspect_gguf_artifact(local_gguf, compute_hash=False)
             assert manifest.format == "GGUF"
             assert manifest.quantization == "Q4_K_M"

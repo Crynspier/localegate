@@ -7,10 +7,16 @@ from dataclasses import dataclass
 
 from locale_gate.contracts.enums import ParseStatus, ReasonCode, RoleBindingStatus
 from locale_gate.evidence.resolver import ResolvedEvidence
+from locale_gate.locales.profiles import ISO_4217_CURRENCIES
 
-# Candidate money pattern in source_text (matches currency symbols/codes + localized numbers)
+_ISO_CODES_ALT = "|".join(sorted(ISO_4217_CURRENCIES.keys()))
+_NUM_CORE = r"(?:\d{1,3}(?:[.\s\u00a0\u202f]\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:[.,]\d{1,3})?"
+
+# Candidate money pattern in source_text (matches all supported ISO codes/symbols + single or multi-digit numbers)
 _MONEY_CANDIDATE_RE = re.compile(
-    r"(?:(?:US\$|CA\$|A\$|NZ\$|HK\$|EUR|USD|GBP|CHF|JPY|PLN|CZK|€|£|\$|¥)[\s\u00a0\u202f]*\d[\d.,\s\u00a0\u202f]*\d|\d[\d.,\s\u00a0\u202f]*\d[\s\u00a0\u202f]*(?:EUR|USD|GBP|CHF|JPY|PLN|CZK|€|£|\$|¥)|\b\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})\b)",
+    rf"(?:(?:US\$|CA\$|A\$|NZ\$|HK\$|{_ISO_CODES_ALT}|€|£|\$|¥)[\s\u00a0\u202f]*{_NUM_CORE}|"
+    rf"{_NUM_CORE}[\s\u00a0\u202f]*(?:{_ISO_CODES_ALT}|€|£|\$|¥)|"
+    rf"\b\d{{1,3}}(?:[.,]\d{{3}})*(?:[.,]\d{{2}})\b)",
     flags=re.IGNORECASE,
 )
 
@@ -87,12 +93,20 @@ def find_closest_temporal_cue(
 
     Returns (cue_type, cue_text) where cue_type is 'start', 'end', or 'negation'.
     Picks the cue with the maximum end offset in preceding_text (closest to the token span).
+    Guards bare English 'to' against infinitive verb phrases like 'want to schedule'.
     """
     candidates: list[tuple[int, str, str]] = []
     for m in _START_CUE_RE.finditer(preceding_text):
         candidates.append((m.end(), "start", m.group(0)))
     for m in _END_CUE_RE.finditer(preceding_text):
-        candidates.append((m.end(), "end", m.group(0)))
+        cue_txt = m.group(0)
+        if cue_txt.lower() == "to":
+            # Bare "to" is only a temporal end cue when immediately governing the timestamp/date
+            # (e.g. "to 10:00", "to at 10:00", "to the 03.11."), not infinitive "want to schedule..."
+            tail = preceding_text[m.end() :]
+            if not re.match(r"^[\s\u00a0\u202f,:]*(?:at|on|the)?[\s\u00a0\u202f]*$", tail, re.I):
+                continue
+        candidates.append((m.end(), "end", cue_txt))
     for m in _NEGATION_CUE_RE.finditer(preceding_text):
         candidates.append((m.end(), "negation", m.group(0)))
 
@@ -198,7 +212,22 @@ def verify_amount_role_binding(
         )
 
     # 4. Check if multiple competing candidates exist with unresolved disjunctive/choice cues
-    if cand_count >= 2 and _UNRESOLVED_CHOICE_RE.search(source_text):
+    # If the selected candidate is immediately preceded by an explicit total cue (e.g. "total $100.00",
+    # "ukupno 100,00 €"), do not falsely flag additive subtotal/tax phrasing as unresolved ambiguity.
+    immediate_left = source_text[max(0, resolved.start - 24) : resolved.start]
+    explicitly_labeled_total = bool(
+        re.search(
+            r"\b(?:ukupno|sveukupno|ukupna\s+vrijednost|ukupni\s+iznos|za\s+platiti|"
+            r"total|grand\s+total|amount\s+due|total\s+due|total\s+amount)\s*(?:iznosi|od|je|is|of|:|=)?\s*$",
+            immediate_left,
+            flags=re.IGNORECASE,
+        )
+    )
+    if (
+        cand_count >= 2
+        and not explicitly_labeled_total
+        and _UNRESOLVED_CHOICE_RE.search(source_text)
+    ):
         return RoleBindingOutcome(
             role_status=RoleBindingStatus.AMBIGUOUS,
             parse_status=ParseStatus.AMBIGUOUS,

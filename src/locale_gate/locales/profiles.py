@@ -53,6 +53,16 @@ ISO_4217_CURRENCIES: dict[str, CurrencySpec] = {
     "KWD": CurrencySpec("KWD", 3, "Kuwaiti Dinar", numeric_code="414"),
     "OMR": CurrencySpec("OMR", 3, "Omani Rial", numeric_code="512"),
     "TND": CurrencySpec("TND", 3, "Tunisian Dinar", numeric_code="788"),
+    "HRK": CurrencySpec(
+        "HRK",
+        2,
+        "Croatian Kuna",
+        numeric_code="191",
+        active=False,
+        effective_from=date(1994, 5, 30),
+        effective_until=date(2022, 12, 31),
+        replaced_by="EUR",
+    ),
 }
 
 
@@ -65,8 +75,8 @@ def validate_currency_for_date(
     """Validate whether an ISO 4217 currency code is valid for `transaction_date` (§5.5).
 
     Distinguishes:
-    - Active currencies: valid unconditionally.
-    - Historical entry: valid if transaction_date is within the historical legal-tender window.
+    - Active currencies: valid when `transaction_date` is absent or on/after `effective_from`.
+    - Historical entry: valid if `allow_historical=True` and `transaction_date` is within the legal-tender window.
     """
     upper = code.upper()
     spec = ISO_4217_CURRENCIES.get(upper)
@@ -74,13 +84,24 @@ def validate_currency_for_date(
         return False, ReasonCode.CURRENCY_UNSUPPORTED, f"Unsupported currency code {code!r}."
 
     if spec.active:
+        if (
+            transaction_date is not None
+            and spec.effective_from is not None
+            and transaction_date < spec.effective_from
+        ):
+            return (
+                False,
+                ReasonCode.CURRENCY_INVALID_FOR_DATE,
+                f"Currency {upper} was not in effect on {transaction_date.isoformat()} "
+                f"(effective from {spec.effective_from.isoformat()}).",
+            )
         return True, None, f"Active ISO 4217 currency {upper}."
 
     # Historical currency
     if not allow_historical or transaction_date is None:
         return (
             False,
-            ReasonCode.CURRENCY_UNSUPPORTED,
+            ReasonCode.CURRENCY_INVALID_FOR_DATE,
             (
                 f"Currency {upper} ({spec.name}) is retired as active legal tender (effective until "
                 f"{spec.effective_until.isoformat() if spec.effective_until else 'unknown'}) "
@@ -91,14 +112,14 @@ def validate_currency_for_date(
     if spec.effective_from is not None and transaction_date < spec.effective_from:
         return (
             False,
-            ReasonCode.CURRENCY_UNSUPPORTED,
+            ReasonCode.CURRENCY_INVALID_FOR_DATE,
             f"Currency {upper} was not in effect on {transaction_date.isoformat()} (effective from {spec.effective_from.isoformat()}).",
         )
 
     if spec.effective_until is not None and transaction_date > spec.effective_until:
         return (
             False,
-            ReasonCode.CURRENCY_UNSUPPORTED,
+            ReasonCode.CURRENCY_INVALID_FOR_DATE,
             (
                 f"Currency {upper} ceased to be legal tender after {spec.effective_until.isoformat()} "
                 f"(replaced by {spec.replaced_by or 'successor'}) "
@@ -288,8 +309,13 @@ LOCALE_PROFILES: dict[str, LocaleProfile] = {
 }
 
 
+_LOCALE_PROFILES_LOWER: dict[str, LocaleProfile] = {
+    k.lower(): v for k, v in LOCALE_PROFILES.items()
+}
+
+
 def get_locale_profile(tag: str | None) -> LocaleProfile | None:
-    """Return the immutable LocaleProfile for a BCP 47 tag, or None if unknown/missing."""
+    """Return the immutable LocaleProfile for a BCP 47 tag (case-insensitive), or None if unknown/missing."""
     if not tag:
         return None
-    return LOCALE_PROFILES.get(tag.strip())
+    return _LOCALE_PROFILES_LOWER.get(tag.strip().lower())

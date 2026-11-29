@@ -74,10 +74,14 @@ POLICY_PROFILES: dict[str, PolicyProfile] = {
 
 
 def get_policy_profile(profile_id: str | None) -> PolicyProfile:
-    """Return the configured PolicyProfile, defaulting to research_simulation_v1."""
+    """Return the configured PolicyProfile, failing closed on unknown profile IDs."""
     if not profile_id:
         return POLICY_PROFILES["research_simulation_v1"]
-    return POLICY_PROFILES.get(profile_id, POLICY_PROFILES["research_simulation_v1"])
+    if profile_id not in POLICY_PROFILES:
+        raise ValueError(
+            f"Unknown policy_profile {profile_id!r}. Allowed: {sorted(POLICY_PROFILES.keys())}"
+        )
+    return POLICY_PROFILES[profile_id]
 
 
 def classify_failure_status(
