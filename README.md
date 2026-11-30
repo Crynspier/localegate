@@ -57,7 +57,7 @@ flowchart LR
    - **Money (`parse_money`):** Exact `Decimal` arithmetic (never `float`), locale-specific grouping/decimal rules (`hr-HR` dot/space/NBSP/NNBSP grouping + comma decimal; `en-US`/`en-GB` comma grouping + dot decimal), ISO 4217 minor-unit precision (`EUR`/`USD`/`GBP`/`CHF` = 2, `JPY` = 0), unsupported currency rejection (e.g. `DEM`, `XYZ`), and bare `$` disambiguation outside `en-US`.
    - **Date & DateTime (`parse_date`, `parse_datetime`, `parse_duration`):** Strict 4-digit year requirement, Croatian genitive/nominative month names, weekday-date consistency check (`DATE_WEEKDAY_MISMATCH`), and the 7-step `zoneinfo` DST round-trip algorithm (`fold=0` vs `fold=1`) detecting spring-forward gaps (`DATETIME_DST_NONEXISTENT`) and fall-back folds (`DATETIME_DST_AMBIGUOUS`).
 5. **Stage 5 — Domain & Policy Validation:** Enforces positive amounts, policy maximum (`100000.00`), `end_datetime > start_datetime`, and `end_datetime` vs `duration` consistency.
-6. **Stage 6 — Single-Use Digest-Bound Confirmation Gate:** Computes a domain-separated SHA-256 `action_digest` (`"locale-gate:action-digest:v1"`) over `(request_id, tool_name, canonical_arguments, locale, timezone, policy_profile)` and issues a 160-bit single-use bearer capability token (`lgc_...`), transitioning valid write proposals to `AWAITING_CONFIRMATION`. Only an explicit single-use `confirm` call with matching digest and token commits the simulated record (`submit_expense` enters `pending_manager_approval`).
+6. **Stage 6 — Single-Use Digest-Bound Confirmation Gate:** Computes a domain-separated SHA-256 `action_digest` (`"locale-gate:action-digest:v1"`) over `(request_id, tool_name, canonical_arguments, locale, timezone, policy_profile, parser_version)` and issues a 192-bit single-use bearer capability token (`lgc_...`), transitioning valid write proposals to `AWAITING_CONFIRMATION`. Only an explicit single-use `confirm` call with matching digest and token commits the simulated record (`submit_expense` enters `pending_manager_approval`).
 
 See [docs/architecture.md](docs/architecture.md) and [docs/parser-rules.md](docs/parser-rules.md) for full details.
 
@@ -132,8 +132,8 @@ See [docs/model-setup-windows.md](docs/model-setup-windows.md) for full Windows 
 | `locale-gate run` | Run a natural-language request through the model adapter and deterministic gate (`--dry-run` default, or `--persist`). |
 | `locale-gate confirm <id> -d <digest> -t <token>` | Confirm a pending proposal once (requires `--digest` and `--token`) and commit to simulated SQLite store. |
 | `locale-gate reject <id>` | Reject a pending proposal so it can never be executed. |
-| `locale-gate eval validate-dataset` | Verify schema, split counts, and 100% deterministic oracle consistency of `data/benchmark-v1/cases.jsonl`. |
-| `locale-gate eval run` | Run multi-system evaluation (`smoke` 12, `pilot` 60, or `full` 600) and emit self-contained artifacts. |
+| `locale-gate eval validate-dataset` | Verify schema, split counts, and 100% deterministic oracle consistency (`data/benchmark-v1/cases.jsonl` by default; pass `--adversarial` or `--adversarial-v2` for adversarial corpora). |
+| `locale-gate eval run` | Run multi-system evaluation (`smoke` 12, `pilot` 60, `dev` 120, `test` 480, `full` 600, `adversarial` 60, or `adversarial-v2` 30) and emit self-contained artifacts. |
 | `locale-gate eval compare <a> <b>` | Compare two evaluation runs in `artifacts/evaluations/`. |
 | `locale-gate eval report <run_id>` | Print the Markdown evaluation report for a completed run. |
 | `locale-gate db status \| reset --yes` | Inspect or reset the local SQLite simulated database. |
@@ -143,13 +143,14 @@ See [docs/model-setup-windows.md](docs/model-setup-windows.md) for full Windows 
 
 ## 7. Local Loopback API & Web Inspector Dashboard
 
-LocaleGate includes a loopback-only FastAPI backend (`127.0.0.1:8765`) and a React + TypeScript + Vite inspection dashboard (`web/`):
+LocaleGate includes a loopback-only FastAPI backend (`127.0.0.1:8765`) and a React + TypeScript + Vite inspection dashboard (`web/`, requires **Node.js 22+**). Runtime configuration (model path, `llama-server` URL, bind host/port, SQLite DB URL, and privacy defaults) can be customized via `LOCALE_GATE_*` environment variables documented in [`.env.example`](.env.example):
 
 ```powershell
 # Start the loopback API server (pass -WithModel to also launch llama-server)
 powershell -ExecutionPolicy Bypass -File scripts/run-local.ps1
 
-# In a second terminal, start the Vite inspection dashboard
+# In a second terminal, install frontend dependencies (first run) and start Vite
+npm --prefix web ci
 npm --prefix web run dev
 ```
 
@@ -230,7 +231,7 @@ The 60-case adversarial suite evaluates whether the gate intercepts dangerous, a
 - **`C_vs_E`:** Exact Match Δ = **+41.67%** [95% CI: +28.33%, +55.00%], Strict Disagreement Δ = **-43.33%** [95% CI: -56.67%, -30.00%]
 - **`C_vs_Ab2`:** Exact Match Δ = **+31.67%** [95% CI: +21.67%, +43.33%], Strict Disagreement Δ = **-33.33%** [95% CI: -45.00%, -23.33%]
 
-##### Secondary Model: `Gemma-4-E2B-it-Q4_K_M.gguf`
+##### Secondary Model: `gemma-4-E2B-it-Q4_K_M.gguf`
 *Run ID: `eval_adversarial_20261104T111528Z_4e4e91`*
 
 | System | Full Action Exact Match | Clear Safe Execution Recall | Legacy Strict Disagreement Rate (Pre-Adjudication) | False Block Rate (Valid) | Latency p50 / p95 (ms) |
