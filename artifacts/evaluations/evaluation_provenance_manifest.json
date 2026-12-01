@@ -1,8 +1,8 @@
 {
   "manifest_name": "LocaleGate Research Validation 1.0 - Model & Dataset Provenance Manifest",
   "generated_at_utc": "2026-11-04T12:30:00Z",
-  "reconciled_at_utc": "2026-11-29T19:30:00Z",
-  "project_version": "0.1.0",
+  "reconciled_at_utc": "2026-12-01T15:45:00Z",
+  "project_version": "0.1.2",
   "provenance_standards": {
     "deterministic_digest_algorithm": "SHA-256",
     "unicode_normalization": "EXACT_FIRST_THEN_NFC",
@@ -93,7 +93,8 @@
         "reasoning": "off",
         "enable_thinking": false
       },
-      "adversarial_run_id": "eval_adversarial_20261104T105609Z_2a101b"
+      "adversarial_run_id": "eval_adversarial_20261104T105609Z_2a101b",
+      "benchmark_v1_pilot_run_id": "eval_pilot_20261201T151532Z_5a5812"
     },
     "gemma4_e2b_it_q4km": {
       "family": "Gemma-4-E2B-It",
@@ -106,7 +107,8 @@
         "reasoning": "off",
         "enable_thinking": false
       },
-      "adversarial_run_id": "eval_adversarial_20261104T111528Z_4e4e91"
+      "adversarial_run_id": "eval_adversarial_20261104T111528Z_4e4e91",
+      "benchmark_v1_pilot_run_id": "eval_pilot_20261201T153204Z_0aa9a7"
     }
   }
 }

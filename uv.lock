@@ -442,7 +442,7 @@ wheels = [
 
 [[package]]
 name = "locale-gate"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "babel" },
@@ -450,6 +450,7 @@ dependencies = [
     { name = "httpx2" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "rich" },
     { name = "sqlalchemy" },
@@ -482,13 +483,14 @@ dev = [
 requires-dist = [
     { name = "babel", specifier = ">=2.16.0,<3.0.0" },
     { name = "fastapi", specifier = ">=0.115.0,<1.0.0" },
-    { name = "httpx2", specifier = ">=2.16.0" },
+    { name = "httpx2", specifier = ">=2.16.0,<3.0.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.112.0,<7.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11.2,<2.0.0" },
     { name = "pydantic", specifier = ">=2.9.0,<3.0.0" },
     { name = "pydantic-settings", specifier = ">=2.5.0,<3.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0,<9.0.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0,<6.0.0" },
+    { name = "python-dotenv", specifier = ">=1.0.1,<2.0.0" },
     { name = "pyyaml", specifier = ">=6.0.2,<7.0.0" },
     { name = "rich", specifier = ">=13.8.0,<14.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6.8,<1.0.0" },

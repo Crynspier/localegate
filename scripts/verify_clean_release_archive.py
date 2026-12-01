@@ -11,6 +11,7 @@ Implements the 6-step clean-environment verification recommended by the technica
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -162,10 +163,20 @@ def test_clean_environment_release(zip_path: Path) -> None:
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent
-    archive_path = (
+    default_archive = (
         project_root
         / "artifacts"
         / "releases"
         / "localegate_research_validation_1.0_evaluation_package.zip"
     )
-    test_clean_environment_release(archive_path)
+    parser = argparse.ArgumentParser(
+        description="Verify clean-environment extraction and execution of a LocaleGate release archive."
+    )
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        default=default_archive,
+        help="Path to the release ZIP archive to verify.",
+    )
+    cli_args = parser.parse_args()
+    test_clean_environment_release(cli_args.archive)

@@ -1430,6 +1430,7 @@ class LocaleGatePipeline:
         diagnostics: list[FieldDiagnostic],
         untrusted_proposal: dict[str, Any],
     ) -> GateResult:
+        policy = get_policy_profile(context.policy_profile)
         action_digest = compute_canonical_action_digest(
             request_id=context.request_id,
             tool_name=tool_name,
@@ -1439,7 +1440,7 @@ class LocaleGatePipeline:
             policy_profile=context.policy_profile,
         )
 
-        if context.require_confirmation:
+        if context.require_confirmation or policy.require_user_confirmation_for_writes:
             conf_token, _ = generate_confirmation_capability_token()
             return AwaitingConfirmationGateResult(
                 request_id=context.request_id,

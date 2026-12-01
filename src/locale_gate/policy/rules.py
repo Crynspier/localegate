@@ -70,6 +70,15 @@ POLICY_PROFILES: dict[str, PolicyProfile] = {
         enforce_role_binding=True,
         require_user_confirmation_for_writes=True,
     ),
+    "auto_execute_simulation_v1": PolicyProfile(
+        profile_id="auto_execute_simulation_v1",
+        max_expense_amount=Decimal("100000.00"),
+        require_expense_description=False,
+        allow_relative_weekday=False,
+        allow_historical_currencies=True,
+        enforce_role_binding=True,
+        require_user_confirmation_for_writes=False,
+    ),
 }
 
 

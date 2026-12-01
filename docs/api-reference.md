@@ -1,11 +1,11 @@
 # Local HTTP API Reference (`v1`)
 
-The FastAPI service (`locale_gate.api.app:create_app`) binds exclusively to loopback (`127.0.0.1` or `::1`), enforces a loopback `Host` header allowlist, rejects cross-origin browser `POST` requests, and caps request bodies at `max_request_body_bytes` (default `65,536` bytes; HTTP `413` on overflow, HTTP `400` on invalid `Content-Length`).
+The FastAPI service (`locale_gate.api.app:create_app`) binds exclusively to loopback (`127.0.0.1` or `::1`), enforces a loopback `Host` header allowlist, rejects cross-origin browser `POST` requests (allowing loopback origins on ports `5173`, `8765`, and the configured `LOCALE_GATE_APP_PORT`), and caps request bodies at `max_request_body_bytes` (default `65,536` bytes; HTTP `413` on overflow, HTTP `400` on invalid `Content-Length`).
 
 ## Endpoints
 
 ### `GET /health` & `GET /api/v1/health`
-Returns service status (`"ok"`), project version (`"0.1.1"`), default `locale` / `timezone`, nested `database` object (`reachable`, `schema_version`, live `audit_chain_intact`), `model_server` health status (`reachable`, `status`, `model_alias`), and discovered `local_models`. (Simulated record counts are returned by `GET /api/v1/simulated-state`.)
+Returns service status (`"ok"`), project version (`"0.1.2"`), default `locale` / `timezone`, nested `database` object (`reachable`, `schema_version`, live `audit_chain_intact`), `model_server` health status (`reachable`, `status`, `model_alias`), and discovered `local_models`. (Simulated record counts are returned by `GET /api/v1/simulated-state`.)
 
 ### `GET /api/v1/config`
 Returns sanitized runtime configuration (`app` and `model` settings without local secret/path leakage).
@@ -47,7 +47,7 @@ Confirms a pending `AWAITING_CONFIRMATION` proposal once and commits the simulat
 Marks a pending `AWAITING_CONFIRMATION` proposal as `rejected` (`CONFIRMATION_REJECTED`) so it can never be executed. Returns HTTP `409` if the proposal is not awaiting confirmation (or already confirmed), and HTTP `404` if the identifier is unknown.
 
 ### `GET /api/v1/simulated-state`
-Returns schema version, live `audit_chain_intact` status, committed simulated `expenses`, committed `events`, `pending_confirmations`, and record `counts`.
+Returns schema version, live `audit_chain_intact` status, bounded committed simulated `expenses`, committed `events`, `pending_confirmations` (optional `limit` query param, default `200`, max `1000`), and exact record `counts`.
 
 ### `GET /api/v1/audit/verify`
 Verifies the SQLite SHA-256 audit hash chain and returns `{"intact": true|false, "verified_events": <int>}`.
@@ -56,13 +56,13 @@ Verifies the SQLite SHA-256 audit hash chain and returns `{"intact": true|false,
 Resets all simulated SQLite tables. Requires explicit `{"confirm_reset": true}` (otherwise HTTP `422`).
 
 ### `GET /api/v1/dataset/cases`
-Lists curated benchmark cases with optional query parameters `suite` (`smoke`, `pilot`, `dev`, `test`, `full`, `adversarial`, `adversarial-v2`), `locale`, `offset`, and `limit`. Returns `{total, items}`.
+Lists curated benchmark cases with validated query parameters `suite` (`smoke`, `pilot`, `dev`, `test`, `full`, `adversarial`, `adversarial-v2`; invalid values return HTTP `422`), `locale`, `offset`, and `limit`. Returns `{total, offset, limit, items}`.
 
 ### `GET /api/v1/evaluations` & `GET /api/v1/evaluations/{run_id}`
 Lists recorded evaluation runs from `artifacts/evaluations/` or retrieves a specific run's `run.json` and `metrics.json`.
 
 ### `POST /api/v1/evaluations`
-Starts a synchronous evaluation run (`suite`: `smoke`, `pilot`, `dev`, `test`, `full`, `adversarial`, or `adversarial-v2`; `model`: `oracle-only` or a configured model selector).
+Starts a synchronous evaluation run (`suite`: `smoke`, `pilot`, `dev`, `test`, `full`, `adversarial`, or `adversarial-v2`; `model`: `oracle-only` or a configured model selector). Protected by a non-reentrant lock; concurrent requests while an evaluation is already running return HTTP `409 Conflict`.
 
 ### `GET /api/v1/evaluations/{run_id}/artifacts` & `GET /api/v1/evaluations/{run_id}/artifacts/{filename}`
 Lists downloadable files (`run.json`, `metrics.json`, `report.md`, `per_case.jsonl`, `reproducibility_manifest.json`, etc.) for an evaluation run or downloads a single allowlisted artifact file (path traversal segments are rejected with HTTP `400`; non-allowlisted filenames return HTTP `403`).

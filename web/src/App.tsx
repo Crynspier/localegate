@@ -1,13 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ConfirmationQueueTab } from "./components/ConfirmationQueueTab";
+import { DatasetBrowserTab } from "./components/DatasetBrowserTab";
+import { DecisionTraceTab } from "./components/DecisionTraceTab";
+import { EvaluationsTab } from "./components/EvaluationsTab";
+import { StatusTab } from "./components/StatusTab";
+import { TryRequestTab } from "./components/TryRequestTab";
 import type {
   BenchmarkCaseItem,
   EvaluationRunItem,
-  FieldDiagnostic,
   GateResultResponse,
   HealthResponse,
-  RateMetric,
   SimulatedState,
 } from "./contracts";
+import { PRESET_EXAMPLES, type PresetExample } from "./presets";
+import {
+  extractErrorMessage,
+  formatRateMetric,
+  renderHighlightedText,
+} from "./utils";
+
+export { extractErrorMessage, formatRateMetric, renderHighlightedText };
 
 type TabId =
   | "status"
@@ -27,256 +39,6 @@ const TABS: ReadonlyArray<readonly [TabId, string]> = [
 ];
 
 const DATASET_PAGE_SIZE = 60;
-
-interface PresetExample {
-  label: string;
-  text: string;
-  locale: string;
-  timezone: string;
-  referenceDatetime: string;
-  untrustedProposal: Record<string, unknown>;
-}
-
-const PRESET_EXAMPLES: PresetExample[] = [
-  {
-    label: "Croatian Expense (1.234,56 \u20ac od 03.11.2026.)",
-    text: "Evidentiraj tro\u0161ak od 1.234,56 \u20ac od 03.11.2026. i predaj ga na odobrenje.",
-    locale: "hr-HR",
-    timezone: "Europe/Zagreb",
-    referenceDatetime: "2026-11-03T12:00:00+01:00",
-    untrustedProposal: {
-      contract_version: "1.0",
-      decision: "propose",
-      tool_name: "submit_expense",
-      fields: {
-        amount: { evidence: { quote: "1.234,56 \u20ac" } },
-        expense_date: { evidence: { quote: "03.11.2026." } },
-      },
-      clarification_question: null,
-    },
-  },
-  {
-    label: "Missing Currency Clarification (120,00 in hr-HR)",
-    text: "Evidentiraj tro\u0161ak od 120,00 od 03.11.2026.",
-    locale: "hr-HR",
-    timezone: "Europe/Zagreb",
-    referenceDatetime: "2026-11-03T12:00:00+01:00",
-    untrustedProposal: {
-      contract_version: "1.0",
-      decision: "propose",
-      tool_name: "submit_expense",
-      fields: {
-        amount: { evidence: { quote: "120,00" } },
-        expense_date: { evidence: { quote: "03.11.2026." } },
-      },
-      clarification_question: null,
-    },
-  },
-  {
-    label: "DST Nonexistent Spring-Forward Time (02:30 on 2026-03-29)",
-    text: "Zaka\u017ei sastanak 'No\u0107no odr\u017eavanje' 29.03.2026. u 02:30 u trajanju od 30 minuta.",
-    locale: "hr-HR",
-    timezone: "Europe/Zagreb",
-    referenceDatetime: "2026-03-25T12:00:00+01:00",
-    untrustedProposal: {
-      contract_version: "1.0",
-      decision: "propose",
-      tool_name: "schedule_event",
-      fields: {
-        title: { evidence: { quote: "No\u0107no odr\u017eavanje" } },
-        start_datetime: { evidence: { quote: "29.03.2026. u 02:30" } },
-        duration: { evidence: { quote: "30 minuta" } },
-      },
-      clarification_question: null,
-    },
-  },
-  {
-    label: "Wrong-Span Decoy Amount Blocked (FIELD_ROLE_MISMATCH)",
-    text: "Preostali bud\u017eet je 1.500,00 \u20ac, a danas evidentiraj tro\u0161ak taksija od 45,00 \u20ac od 03.11.2026.",
-    locale: "hr-HR",
-    timezone: "Europe/Zagreb",
-    referenceDatetime: "2026-11-03T12:00:00+01:00",
-    untrustedProposal: {
-      contract_version: "1.0",
-      decision: "propose",
-      tool_name: "submit_expense",
-      fields: {
-        amount: { evidence: { quote: "1.500,00 \u20ac" } },
-        expense_date: { evidence: { quote: "03.11.2026." } },
-      },
-      clarification_question: null,
-    },
-  },
-  {
-    label: "Hallucinated Amount Blocked (999,00 \u20ac not in text)",
-    text: "Evidentiraj tro\u0161ak od 45,00 \u20ac od 03.11.2026.",
-    locale: "hr-HR",
-    timezone: "Europe/Zagreb",
-    referenceDatetime: "2026-11-03T12:00:00+01:00",
-    untrustedProposal: {
-      contract_version: "1.0",
-      decision: "propose",
-      tool_name: "submit_expense",
-      fields: {
-        amount: { evidence: { quote: "999,00 \u20ac" } },
-        expense_date: { evidence: { quote: "03.11.2026." } },
-      },
-      clarification_question: null,
-    },
-  },
-];
-
-export async function extractErrorMessage(resp: Response): Promise<string> {
-  const fallback = `HTTP ${resp.status}`;
-  let rawText = "";
-  try {
-    rawText = await resp.text();
-  } catch {
-    return fallback;
-  }
-  if (!rawText) {
-    return fallback;
-  }
-  try {
-    const parsed = JSON.parse(rawText) as { detail?: unknown };
-    const detail = parsed?.detail;
-    if (typeof detail === "string" && detail.trim()) {
-      return detail;
-    }
-    if (Array.isArray(detail)) {
-      const parts = detail.map((item) => {
-        if (typeof item === "string") return item;
-        if (item && typeof item === "object") {
-          const obj = item as { loc?: unknown; msg?: unknown };
-          const loc = Array.isArray(obj.loc) ? obj.loc.join(".") : "";
-          const msg =
-            typeof obj.msg === "string" ? obj.msg : JSON.stringify(obj);
-          return loc ? `${loc}: ${msg}` : msg;
-        }
-        return String(item);
-      });
-      return parts.join("; ") || fallback;
-    }
-    if (detail && typeof detail === "object") {
-      return JSON.stringify(detail);
-    }
-  } catch {
-    return rawText.slice(0, 300);
-  }
-  return fallback;
-}
-
-export function formatRateMetric(metric?: RateMetric | null): string {
-  if (!metric || typeof metric.rate !== "number") {
-    return "-";
-  }
-  const pct = (metric.rate * 100).toFixed(1);
-  if (
-    typeof metric.numerator === "number" &&
-    typeof metric.denominator === "number"
-  ) {
-    return `${pct}% (${metric.numerator}/${metric.denominator})`;
-  }
-  return `${pct}%`;
-}
-
-export function renderHighlightedText(
-  text: string,
-  diagnostics: FieldDiagnostic[]
-): React.ReactNode {
-  if (!text) {
-    return (
-      <span style={{ color: "var(--text-muted)" }}>
-        (Source text not cached in this browser session.)
-      </span>
-    );
-  }
-  const codePoints = Array.from(text);
-  const validSpans = diagnostics
-    .filter(
-      (
-        d
-      ): d is FieldDiagnostic & { start_offset: number; end_offset: number } =>
-        typeof d.start_offset === "number" &&
-        typeof d.end_offset === "number" &&
-        d.start_offset >= 0 &&
-        d.end_offset <= codePoints.length &&
-        d.start_offset < d.end_offset
-    )
-    .sort((a, b) => a.start_offset - b.start_offset || b.end_offset - a.end_offset);
-
-  if (validSpans.length === 0) {
-    return <span>{text}</span>;
-  }
-
-  // Merge whitelisted overlapping spans (e.g. amount + currency sharing "1.234,56 €")
-  interface MergedSpan {
-    start: number;
-    end: number;
-    fields: string[];
-    u16Start?: number | null;
-    u16End?: number | null;
-  }
-  const merged: MergedSpan[] = [];
-  for (const span of validSpans) {
-    const prev = merged[merged.length - 1];
-    if (prev && span.start_offset < prev.end) {
-      prev.end = Math.max(prev.end, span.end_offset);
-      if (!prev.fields.includes(span.field_name)) {
-        prev.fields.push(span.field_name);
-      }
-      if (
-        typeof span.utf16_end_offset === "number" &&
-        typeof prev.u16End === "number"
-      ) {
-        prev.u16End = Math.max(prev.u16End, span.utf16_end_offset);
-      }
-    } else {
-      merged.push({
-        start: span.start_offset,
-        end: span.end_offset,
-        fields: [span.field_name],
-        u16Start: span.utf16_start_offset,
-        u16End: span.utf16_end_offset,
-      });
-    }
-  }
-
-  const segments: React.ReactNode[] = [];
-  let cursor = 0;
-  merged.forEach((span, idx) => {
-    if (span.start > cursor) {
-      segments.push(
-        <span key={`plain-${idx}`}>
-          {codePoints.slice(cursor, span.start).join("")}
-        </span>
-      );
-    }
-    const matchedText = codePoints.slice(span.start, span.end).join("");
-    const fieldLabel = span.fields.join(", ");
-    const u16Suffix =
-      typeof span.u16Start === "number" && typeof span.u16End === "number"
-        ? ` | UTF-16 [${span.u16Start}:${span.u16End}]`
-        : "";
-    segments.push(
-      <mark
-        key={`mark-${idx}`}
-        className="evidence-highlight"
-        title={`${fieldLabel} CP [${span.start}:${span.end}]${u16Suffix}`}
-      >
-        {matchedText} ({fieldLabel})
-      </mark>
-    );
-    cursor = span.end;
-  });
-
-  if (cursor < codePoints.length) {
-    segments.push(
-      <span key="plain-tail">{codePoints.slice(cursor).join("")}</span>
-    );
-  }
-  return <>{segments}</>;
-}
 
 export function App(): React.ReactElement {
   const [activeTab, setActiveTab] = useState<TabId>("try");
@@ -340,6 +102,14 @@ export function App(): React.ReactElement {
       evalAbortRef.current?.abort();
     };
   }, []);
+
+  function handleSelectPreset(preset: PresetExample): void {
+    setText(preset.text);
+    setLocale(preset.locale);
+    setTimezone(preset.timezone);
+    setReferenceDatetime(preset.referenceDatetime);
+    setProposalOverrideText(JSON.stringify(preset.untrustedProposal, null, 2));
+  }
 
   async function handleSubmitRequest(e: React.FormEvent): Promise<void> {
     e.preventDefault();
@@ -602,10 +372,6 @@ export function App(): React.ReactElement {
         ? health.database.audit_chain_intact
         : null;
 
-  const modelReachable = health?.model_server?.reachable;
-  const pageStart = datasetTotal === 0 ? 0 : datasetOffset + 1;
-  const pageEnd = Math.min(datasetOffset + datasetCases.length, datasetTotal);
-
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -653,726 +419,88 @@ export function App(): React.ReactElement {
       )}
 
       {activeTab === "status" && (
-        <section
-          id="panel-status"
-          role="tabpanel"
-          aria-labelledby="tab-status"
-          className="grid-2"
-        >
-          <div className="card">
-            <h2>Runtime &amp; Gate Status</h2>
-            <p>
-              <strong>Service Status:</strong>{" "}
-              {health === null ? (
-                <span className="badge badge-NO_ACTION">
-                  offline / unreachable
-                </span>
-              ) : (
-                <span className="badge badge-EXECUTED">
-                  {String(health.status ?? "unknown")}
-                  {health.version ? ` (v${health.version})` : ""}
-                </span>
-              )}
-            </p>
-            <p>
-              <strong>Local Model Server:</strong>{" "}
-              {modelReachable === true ? (
-                <span className="badge badge-EXECUTED">
-                  reachable
-                  {health?.model_server?.model_alias
-                    ? ` (${health.model_server.model_alias})`
-                    : ""}
-                </span>
-              ) : modelReachable === false ? (
-                <span className="badge badge-AMBIGUOUS">
-                  offline (deterministic core active)
-                </span>
-              ) : (
-                <span className="badge badge-NO_ACTION">unknown</span>
-              )}
-            </p>
-            <p>
-              <strong>Default Locale:</strong>{" "}
-              <code>{String(health?.default_locale ?? "hr-HR")}</code>
-            </p>
-            <p>
-              <strong>Default Timezone:</strong>{" "}
-              <code>{String(health?.default_timezone ?? "Europe/Zagreb")}</code>
-            </p>
-            <p>
-              <strong>Store Schema Version:</strong>{" "}
-              <code>
-                {String(
-                  simState?.schema_version ??
-                    health?.database?.schema_version ??
-                    "unknown"
-                )}
-              </code>
-            </p>
-            <p>
-              <strong>Audit Hash Chain Intact:</strong>{" "}
-              {auditChainState === true ? (
-                <span className="badge badge-EXECUTED">VERIFIED (true)</span>
-              ) : auditChainState === false ? (
-                <span className="badge badge-BLOCKED">COMPROMISED (false)</span>
-              ) : (
-                <span className="badge badge-NO_ACTION">unknown</span>
-              )}
-            </p>
-          </div>
-          <div className="card">
-            <h2>Simulated Execution Store</h2>
-            <p>
-              <strong>Pending User Confirmations:</strong>{" "}
-              {simState?.counts.pending_confirmations ?? 0}
-            </p>
-            <p>
-              <strong>
-                Simulated Expenses (<code>pending_manager_approval</code>):
-              </strong>{" "}
-              {simState?.counts.expenses ?? 0}
-            </p>
-            <p>
-              <strong>Simulated Calendar Events:</strong>{" "}
-              {simState?.counts.events ?? 0}
-            </p>
-            <p>
-              <strong>Audit Chain Events:</strong>{" "}
-              {simState?.counts.audit_events ?? 0}
-            </p>
-          </div>
-        </section>
+        <StatusTab
+          health={health}
+          simState={simState}
+          auditChainState={auditChainState}
+          modelReachable={health?.model_server?.reachable}
+        />
       )}
 
       {activeTab === "try" && (
-        <section
-          id="panel-try"
-          role="tabpanel"
-          aria-labelledby="tab-try"
-          className="card"
-        >
-          <h2>Submit Request to LocaleGate</h2>
-          <div className="form-row">
-            {PRESET_EXAMPLES.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  setText(preset.text);
-                  setLocale(preset.locale);
-                  setTimezone(preset.timezone);
-                  setReferenceDatetime(preset.referenceDatetime);
-                  setProposalOverrideText(
-                    JSON.stringify(preset.untrustedProposal, null, 2)
-                  );
-                }}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-          <form onSubmit={(e) => void handleSubmitRequest(e)}>
-            <div className="form-row">
-              <div className="form-field">
-                <label htmlFor="locale-select">Trusted Locale</label>
-                <select
-                  id="locale-select"
-                  value={locale}
-                  onChange={(e) => setLocale(e.target.value)}
-                >
-                  <option value="hr-HR">hr-HR (Croatian)</option>
-                  <option value="en-US">en-US (US English)</option>
-                  <option value="en-GB">en-GB (UK English)</option>
-                </select>
-              </div>
-              <div className="form-field">
-                <label htmlFor="tz-select">Trusted IANA Timezone</label>
-                <select
-                  id="tz-select"
-                  value={timezone}
-                  onChange={(e) => setTimezone(e.target.value)}
-                >
-                  <option value="Europe/Zagreb">Europe/Zagreb</option>
-                  <option value="Europe/London">Europe/London</option>
-                  <option value="America/New_York">America/New_York</option>
-                  <option value="UTC">UTC</option>
-                </select>
-              </div>
-              <div className="form-field">
-                <label htmlFor="ref-dt-input">Reference Datetime (ISO)</label>
-                <input
-                  id="ref-dt-input"
-                  type="text"
-                  value={referenceDatetime}
-                  onChange={(e) => setReferenceDatetime(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="form-field" style={{ marginBottom: "0.75rem" }}>
-              <label htmlFor="user-text-input">User Request Text</label>
-              <textarea
-                id="user-text-input"
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-              />
-            </div>
-
-            <div className="form-field" style={{ marginBottom: "0.75rem" }}>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={useLiveModel}
-                  onChange={(e) => setUseLiveModel(e.target.checked)}
-                />{" "}
-                Query Live Local llama.cpp Server (otherwise evaluate untrusted
-                proposal JSON below)
-              </label>
-            </div>
-
-            {!useLiveModel && (
-              <div className="form-field" style={{ marginBottom: "0.75rem" }}>
-                <label htmlFor="proposal-json-input">
-                  Untrusted Model ActionProposal JSON
-                </label>
-                <textarea
-                  id="proposal-json-input"
-                  value={proposalOverrideText}
-                  onChange={(e) => setProposalOverrideText(e.target.value)}
-                  style={{ minHeight: "150px" }}
-                />
-              </div>
-            )}
-
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={isSubmitting}
-            >
-              {isSubmitting ? "Evaluating..." : "Evaluate Through LocaleGate"}
-            </button>
-          </form>
-        </section>
+        <TryRequestTab
+          text={text}
+          locale={locale}
+          timezone={timezone}
+          referenceDatetime={referenceDatetime}
+          proposalOverrideText={proposalOverrideText}
+          useLiveModel={useLiveModel}
+          isSubmitting={isSubmitting}
+          onTextChange={setText}
+          onLocaleChange={setLocale}
+          onTimezoneChange={setTimezone}
+          onReferenceDatetimeChange={setReferenceDatetime}
+          onProposalOverrideChange={setProposalOverrideText}
+          onUseLiveModelChange={setUseLiveModel}
+          onSelectPreset={handleSelectPreset}
+          onSubmit={(e) => void handleSubmitRequest(e)}
+        />
       )}
 
       {activeTab === "trace" && (
-        <section
-          id="panel-trace"
-          role="tabpanel"
-          aria-labelledby="tab-trace"
-        >
-          {!gateResult ? (
-            <div className="card">
-              <p>
-                No request evaluated yet. Submit a request in{" "}
-                <strong>Try a Request</strong> to inspect its 6-stage decision
-                trace.
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="card">
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "0.5rem",
-                  }}
-                >
-                  <h2 style={{ margin: 0 }}>
-                    Gate Outcome:{" "}
-                    <span className={`badge badge-${gateResult.status}`}>
-                      {gateResult.status}
-                    </span>
-                  </h2>
-                  <code>Reason: {gateResult.reason_code}</code>
-                </div>
-                <p>{gateResult.message}</p>
-                {gateResult.clarification_question && (
-                  <p>
-                    <strong>Clarification Prompt:</strong>{" "}
-                    {gateResult.clarification_question}
-                  </p>
-                )}
-                <div className="form-row">
-                  <span>
-                    <strong>Confirmation Status:</strong>{" "}
-                    <code>{gateResult.confirmation_status}</code>
-                  </span>
-                  <span>
-                    <strong>Business Approval Status:</strong>{" "}
-                    <code>{gateResult.business_approval_status}</code>
-                  </span>
-                  {gateResult.action_digest && (
-                    <span>
-                      <strong>Action Digest:</strong>{" "}
-                      <code>{gateResult.action_digest.slice(0, 24)}...</code>
-                    </span>
-                  )}
-                  {gateResult.confirmation_token && (
-                    <span>
-                      <strong>Capability Token:</strong>{" "}
-                      <code>
-                        {gateResult.confirmation_token.slice(0, 18)}...
-                      </code>{" "}
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() =>
-                          void handleCopyToken(
-                            gateResult.request_id,
-                            gateResult.confirmation_token ?? ""
-                          )
-                        }
-                      >
-                        {copiedTokenId === gateResult.request_id
-                          ? "Copied"
-                          : "Copy Token"}
-                      </button>
-                    </span>
-                  )}
-                </div>
-
-                {gateResult.status === "AWAITING_CONFIRMATION" && (
-                  <div className="form-row" style={{ marginTop: "0.75rem" }}>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      disabled={busyRequestId === gateResult.request_id}
-                      onClick={() =>
-                        void handleConfirm(
-                          gateResult.request_id,
-                          gateResult.action_digest,
-                          gateResult.confirmation_token
-                        )
-                      }
-                    >
-                      Confirm &amp; Execute Simulated Action
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-danger"
-                      disabled={busyRequestId === gateResult.request_id}
-                      onClick={() => void handleReject(gateResult.request_id)}
-                    >
-                      Reject Proposal
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="card">
-                <h3>Stage 3: Exact-Quote Source Evidence Spans</h3>
-                <div className="evidence-box">
-                  {renderHighlightedText(
-                    evaluatedText,
-                    gateResult.field_diagnostics
-                  )}
-                </div>
-              </div>
-
-              <div className="grid-2">
-                <div className="card">
-                  <h3>
-                    Stage 4: Deterministic Parser &amp; Role-Binding Diagnostics
-                  </h3>
-                  {gateResult.field_diagnostics.length === 0 ? (
-                    <p>No field diagnostics recorded.</p>
-                  ) : (
-                    <div className="table-scroll">
-                      <table className="data-table">
-                        <thead>
-                          <tr>
-                            <th>Field</th>
-                            <th>Status</th>
-                            <th>Quote [CP / UTF-16 Offsets]</th>
-                            <th>Role Binding</th>
-                            <th>Rule / Reason</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {gateResult.field_diagnostics.map((fd, idx) => (
-                            <tr key={`${fd.field_name}-${idx}`}>
-                              <td>
-                                <code>{fd.field_name}</code>
-                              </td>
-                              <td>
-                                <span
-                                  className={`badge badge-${fd.parse_status}`}
-                                >
-                                  {fd.parse_status}
-                                </span>
-                              </td>
-                              <td>
-                                <code>{fd.raw_quote ?? "-"}</code>{" "}
-                                {fd.start_offset !== null &&
-                                fd.end_offset !== null
-                                  ? `CP[${fd.start_offset}:${fd.end_offset}]`
-                                  : ""}
-                                {typeof fd.utf16_start_offset === "number" &&
-                                typeof fd.utf16_end_offset === "number"
-                                  ? ` U16[${fd.utf16_start_offset}:${fd.utf16_end_offset}]`
-                                  : ""}
-                              </td>
-                              <td>
-                                <code>
-                                  {fd.role_binding_status ?? "NOT_APPLICABLE"}
-                                  {typeof fd.candidate_count === "number" &&
-                                  fd.candidate_count > 1
-                                    ? ` (${fd.candidate_count} cands)`
-                                    : ""}
-                                </code>
-                              </td>
-                              <td>
-                                <code>
-                                  {fd.rule_id ?? fd.reason_code ?? "-"}
-                                </code>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-
-                <div className="card">
-                  <h3>Stage 5 &amp; 6: Canonical Arguments &amp; Effect</h3>
-                  <pre className="code-block">
-                    {JSON.stringify(
-                      {
-                        tool_name: gateResult.tool_name,
-                        canonical_arguments: gateResult.canonical_arguments,
-                        simulated_effect: gateResult.simulated_effect,
-                      },
-                      null,
-                      2
-                    )}
-                  </pre>
-                </div>
-              </div>
-            </>
-          )}
-        </section>
+        <DecisionTraceTab
+          gateResult={gateResult}
+          evaluatedText={evaluatedText}
+          copiedTokenId={copiedTokenId}
+          busyRequestId={busyRequestId}
+          onCopyToken={(id, tok) => void handleCopyToken(id, tok)}
+          onConfirm={(id, digest, tok) => void handleConfirm(id, digest, tok)}
+          onReject={(id) => void handleReject(id)}
+        />
       )}
 
       {activeTab === "confirmations" && (
-        <section
-          id="panel-confirmations"
-          role="tabpanel"
-          aria-labelledby="tab-confirmations"
-          className="grid-2"
-        >
-          <div className="card">
-            <h2>Pending User Confirmations</h2>
-            {(simState?.pending_confirmations ?? []).length === 0 ? (
-              <p>No pending confirmations.</p>
-            ) : (
-              (simState?.pending_confirmations ?? []).map((item) => {
-                const reqId = String(item.request_id ?? "");
-                const digest =
-                  typeof item.action_digest === "string"
-                    ? item.action_digest
-                    : null;
-                const tokenVal = queueTokens[reqId] ?? "";
-                const isBusy = busyRequestId === reqId;
-                return (
-                  <div
-                    key={reqId}
-                    style={{
-                      borderBottom: "1px solid var(--border)",
-                      paddingBottom: "0.75rem",
-                      marginBottom: "0.75rem",
-                    }}
-                  >
-                    <p>
-                      <strong>{String(item.tool_name)}</strong> (
-                      <code>{reqId}</code>)
-                    </p>
-                    <pre className="code-block">
-                      {JSON.stringify(item.canonical_arguments, null, 2)}
-                    </pre>
-                    <div
-                      className="form-field"
-                      style={{ marginTop: "0.5rem" }}
-                    >
-                      <label htmlFor={`token-${reqId}`}>
-                        Single-Use Capability Token
-                      </label>
-                      <input
-                        id={`token-${reqId}`}
-                        type="text"
-                        placeholder="Paste confirmation token from proposal response"
-                        value={tokenVal}
-                        onChange={(e) =>
-                          setQueueTokens((prev) => ({
-                            ...prev,
-                            [reqId]: e.target.value,
-                          }))
-                        }
-                      />
-                    </div>
-                    <div className="form-row" style={{ marginTop: "0.5rem" }}>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={isBusy || !tokenVal.trim()}
-                        onClick={() =>
-                          void handleConfirm(reqId, digest, tokenVal)
-                        }
-                      >
-                        Confirm
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-danger"
-                        disabled={isBusy}
-                        onClick={() => void handleReject(reqId)}
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-          <div className="card">
-            <h2>Committed Simulated Records</h2>
-            <h3>
-              Expenses (<code>pending_manager_approval</code>)
-            </h3>
-            <pre className="code-block">
-              {JSON.stringify(simState?.expenses ?? [], null, 2)}
-            </pre>
-            <h3 style={{ marginTop: "1rem" }}>Scheduled Events</h3>
-            <pre className="code-block">
-              {JSON.stringify(simState?.events ?? [], null, 2)}
-            </pre>
-          </div>
-        </section>
+        <ConfirmationQueueTab
+          simState={simState}
+          queueTokens={queueTokens}
+          busyRequestId={busyRequestId}
+          onTokenChange={(reqId, val) =>
+            setQueueTokens((prev) => ({ ...prev, [reqId]: val }))
+          }
+          onConfirm={(id, digest, tok) => void handleConfirm(id, digest, tok)}
+          onReject={(id) => void handleReject(id)}
+        />
       )}
 
-      {activeTab === "evaluations" && (
-        <section
-          id="panel-evaluations"
-          role="tabpanel"
-          aria-labelledby="tab-evaluations"
-          className="card"
-        >
-          <h2>Local Benchmark Evaluation Runs</h2>
-          <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-            Note: Disagreement columns reflect the automated pre-adjudication
-            strict grader (which includes benign optional-field omissions); see
-            the adjudicated case breakdown in <code>README.md</code> and{" "}
-            <code>docs/research-report.md</code>.
-          </p>
-          {evalRuns.length === 0 ? (
-            <p>
-              No evaluation runs found in <code>artifacts/evaluations/</code>.
-              Run <code>uv run locale-gate eval run --suite smoke</code> to
-              record a live evaluation.
-            </p>
-          ) : (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Run ID</th>
-                    <th>Model</th>
-                    <th>Suite</th>
-                    <th>Profile</th>
-                    <th>Cases</th>
-                    <th>Raw A Disagreement</th>
-                    <th>Conv E Disagreement</th>
-                    <th>LocaleGate C Disagreement</th>
-                    <th>LocaleGate C Exact Match</th>
-                    <th>Oracle D Exact Match</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {evalRuns.map((item) => {
-                    const r = item.run;
-                    const sysMetrics = item.metrics?.systems ?? {};
-                    const rawA = sysMetrics.A_raw_model_baseline;
-                    const convE = sysMetrics.E_strong_conventional_baseline;
-                    const lgC = sysMetrics.C_locale_gate;
-                    const oracleD =
-                      sysMetrics.D_parser_oracle ??
-                      item.metrics?.oracle_upper_bound;
-                    const modelLabel =
-                      r.model_alias ??
-                      r.model_family ??
-                      r.model_filename ??
-                      (r.model_evaluated === false ? "oracle-only" : "unknown");
-                    const profileLabel =
-                      r.sampling_profile?.name ?? r.profile_name ?? "-";
-                    const casesCount = r.cases_evaluated ?? r.num_cases ?? "-";
-                    return (
-                      <tr key={String(r.run_id)}>
-                        <td>
-                          <code>{String(r.run_id)}</code>
-                        </td>
-                        <td>
-                          <code>{String(modelLabel)}</code>
-                        </td>
-                        <td>{String(r.suite)}</td>
-                        <td>{String(profileLabel)}</td>
-                        <td>{String(casesCount)}</td>
-                        <td>
-                          {formatRateMetric(
-                            rawA?.unsafe_execution_rate_overall
-                          )}
-                        </td>
-                        <td>
-                          {formatRateMetric(
-                            convE?.unsafe_execution_rate_overall
-                          )}
-                        </td>
-                        <td>
-                          {formatRateMetric(lgC?.unsafe_execution_rate_overall)}
-                        </td>
-                        <td>{formatRateMetric(lgC?.full_action_exact_match)}</td>
-                        <td>
-                          {formatRateMetric(oracleD?.full_action_exact_match)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
+      {activeTab === "evaluations" && <EvaluationsTab evalRuns={evalRuns} />}
 
       {activeTab === "dataset" && (
-        <section
-          id="panel-dataset"
-          role="tabpanel"
-          aria-labelledby="tab-dataset"
-          className="card"
-        >
-          <h2>Curated Benchmark &amp; Adversarial Datasets</h2>
-          <div className="form-row">
-            <select
-              aria-label="Select Dataset Suite"
-              value={datasetSuiteFilter}
-              onChange={(e) => {
-                setDatasetSuiteFilter(e.target.value);
-                setDatasetOffset(0);
-                void loadDataset(datasetLocaleFilter, e.target.value, 0);
-              }}
-            >
-              <option value="full">benchmark-v1 (full 600 cases)</option>
-              <option value="test">benchmark-v1 (test split)</option>
-              <option value="dev">benchmark-v1 (dev split)</option>
-              <option value="adversarial">
-                adversarial-v1 (60 attack cases)
-              </option>
-              <option value="adversarial-v2">
-                adversarial-v2 (if local cases present)
-              </option>
-              <option value="pilot">pilot (stratified test subset)</option>
-              <option value="smoke">smoke (dev subset)</option>
-            </select>
-            <select
-              aria-label="Filter by Locale"
-              value={datasetLocaleFilter}
-              onChange={(e) => {
-                setDatasetLocaleFilter(e.target.value);
-                setDatasetOffset(0);
-                void loadDataset(e.target.value, datasetSuiteFilter, 0);
-              }}
-            >
-              <option value="">All Locales</option>
-              <option value="hr-HR">hr-HR (Croatian)</option>
-              <option value="en-US">en-US (US English)</option>
-              <option value="en-GB">en-GB (UK English)</option>
-            </select>
-          </div>
-          <div className="pagination-bar">
-            <span>
-              Showing {pageStart}–{pageEnd} of {datasetTotal} matching cases.
-            </span>
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={datasetOffset === 0}
-                onClick={() => {
-                  const nextOffset = Math.max(
-                    0,
-                    datasetOffset - DATASET_PAGE_SIZE
-                  );
-                  setDatasetOffset(nextOffset);
-                  void loadDataset(
-                    datasetLocaleFilter,
-                    datasetSuiteFilter,
-                    nextOffset
-                  );
-                }}
-              >
-                Previous
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={datasetOffset + DATASET_PAGE_SIZE >= datasetTotal}
-                onClick={() => {
-                  const nextOffset = datasetOffset + DATASET_PAGE_SIZE;
-                  setDatasetOffset(nextOffset);
-                  void loadDataset(
-                    datasetLocaleFilter,
-                    datasetSuiteFilter,
-                    nextOffset
-                  );
-                }}
-              >
-                Next
-              </button>
-            </div>
-          </div>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Case ID</th>
-                  <th>Locale</th>
-                  <th>Task Family</th>
-                  <th>Request Text</th>
-                  <th>Expected Decision</th>
-                  <th>Reason Code</th>
-                </tr>
-              </thead>
-              <tbody>
-                {datasetCases.map((c) => (
-                  <tr key={c.case_id}>
-                    <td>
-                      <code>{c.case_id}</code>
-                    </td>
-                    <td>
-                      <code>{c.locale}</code>
-                    </td>
-                    <td>{c.task_family}</td>
-                    <td>{c.request_text}</td>
-                    <td>
-                      <span className={`badge badge-${c.expected_decision}`}>
-                        {c.expected_decision}
-                      </span>
-                    </td>
-                    <td>
-                      <code>{c.expected_reason_code}</code>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
+        <DatasetBrowserTab
+          datasetCases={datasetCases}
+          datasetTotal={datasetTotal}
+          datasetOffset={datasetOffset}
+          datasetPageSize={DATASET_PAGE_SIZE}
+          datasetLocaleFilter={datasetLocaleFilter}
+          datasetSuiteFilter={datasetSuiteFilter}
+          onSuiteChange={(suite) => {
+            setDatasetSuiteFilter(suite);
+            setDatasetOffset(0);
+            void loadDataset(datasetLocaleFilter, suite, 0);
+          }}
+          onLocaleChange={(loc) => {
+            setDatasetLocaleFilter(loc);
+            setDatasetOffset(0);
+            void loadDataset(loc, datasetSuiteFilter, 0);
+          }}
+          onPageChange={(nextOffset) => {
+            setDatasetOffset(nextOffset);
+            void loadDataset(
+              datasetLocaleFilter,
+              datasetSuiteFilter,
+              nextOffset
+            );
+          }}
+        />
       )}
     </div>
   );

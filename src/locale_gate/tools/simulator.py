@@ -263,6 +263,15 @@ class SimulatedStore:
                         created_at_utc=datetime.now(UTC).isoformat(),
                     )
                 )
+            elif row[0] != SCHEMA_VERSION:
+                conn.execute(
+                    schema_info_table.update()
+                    .where(schema_info_table.c.version == row[0])
+                    .values(
+                        version=SCHEMA_VERSION,
+                        created_at_utc=datetime.now(UTC).isoformat(),
+                    )
+                )
 
     def reset_all(self, *, confirmed: bool = False) -> None:
         """Reset all simulated tables. Requires explicit confirmed=True."""
@@ -371,13 +380,16 @@ class SimulatedStore:
             if self.db_url.startswith("sqlite")
             else audit_events_table.c.created_at_utc.asc()
         )
-        rows = conn.execute(select(audit_events_table).order_by(order_col)).mappings().all()
+        total_rows = int(
+            conn.execute(select(func.count()).select_from(audit_events_table)).scalar_one()
+        )
+        result = conn.execute(select(audit_events_table).order_by(order_col)).mappings()
         prev = "GENESIS"
-        for r in rows:
+        for r in result:
             if r["prev_event_hash"] is None or r["event_hash"] is None:
-                return False, len(rows)
+                return False, total_rows
             if r["prev_event_hash"] != prev:
-                return False, len(rows)
+                return False, total_rows
             expected = _compute_audit_event_hash(
                 prev_hash=prev,
                 event_id=r["event_id"],
@@ -393,9 +405,9 @@ class SimulatedStore:
                 is_dry_run=bool(r["is_dry_run"]),
             )
             if expected != r["event_hash"]:
-                return False, len(rows)
+                return False, total_rows
             prev = expected
-        return True, len(rows)
+        return True, total_rows
 
     def verify_audit_chain(self) -> tuple[bool, int]:
         """Verify the tamper-evident SHA-256 hash chain across all audit events (§11).
@@ -698,13 +710,45 @@ class SimulatedStore:
                     if expires_at.tzinfo is None:
                         expires_at = expires_at.replace(tzinfo=UTC)
                     if now > expires_at:
+                        expired_result = BlockedGateResult(
+                            request_id=row["request_id"],
+                            proposal_id=row["proposal_id"],
+                            audit_correlation_id=row["audit_correlation_id"],
+                            reason_code=ReasonCode.CONFIRMATION_INVALID_OR_EXPIRED,
+                            message="Confirmation window expired.",
+                            tool_name=prior_result.tool_name,
+                            canonical_arguments=prior_result.canonical_arguments,
+                            field_diagnostics=prior_result.field_diagnostics,
+                            confirmation_status=ConfirmationStatus.EXPIRED,
+                            business_approval_status=BusinessApprovalStatus.NOT_APPLICABLE,
+                            action_digest=prior_result.action_digest,
+                            untrusted_proposal=prior_result.untrusted_proposal,
+                        )
                         conn.execute(
                             requests_table.update()
                             .where(requests_table.c.request_id == row["request_id"])
                             .values(
+                                status=GateDecisionStatus.BLOCKED.value,
+                                reason_code=ReasonCode.CONFIRMATION_INVALID_OR_EXPIRED.value,
                                 confirmation_status=ConfirmationStatus.EXPIRED.value,
+                                confirmation_token_sha256=None,
+                                business_approval_status=BusinessApprovalStatus.NOT_APPLICABLE.value,
+                                gate_result_json=expired_result.model_dump_json(),
                                 updated_at_utc=now,
                             )
+                        )
+                        self._append_audit_event_in_tx(
+                            conn,
+                            audit_correlation_id=row["audit_correlation_id"],
+                            request_id=row["request_id"],
+                            proposal_id=row["proposal_id"],
+                            event_type="CONFIRMATION_EXPIRED",
+                            status=GateDecisionStatus.BLOCKED.value,
+                            reason_code=ReasonCode.CONFIRMATION_INVALID_OR_EXPIRED.value,
+                            action_digest=prior_result.action_digest,
+                            details_dict={"expired_at_utc": expires_at.isoformat()},
+                            created_at_utc=now.isoformat(),
+                            is_dry_run=False,
                         )
                         conn.commit()
                         raise ValueError(
@@ -1092,15 +1136,31 @@ class SimulatedStore:
 
         raise ValueError(f"Unsupported tool for simulation: {tool_name}")
 
-    def get_simulated_state(self) -> dict[str, Any]:
-        """Return all committed simulated expenses, events, pending confirmations, and counts."""
+    def get_simulated_state(self, *, limit: int = 200) -> dict[str, Any]:
+        """Return bounded simulated expenses, events, pending confirmations, and exact counts."""
+        bounded_limit = max(1, min(limit, 1000))
         with self.engine.begin() as conn:
+            expenses_total = int(
+                conn.execute(
+                    select(func.count()).select_from(simulated_expenses_table)
+                ).scalar_one()
+            )
+            events_total = int(
+                conn.execute(select(func.count()).select_from(simulated_events_table)).scalar_one()
+            )
+            pending_total = int(
+                conn.execute(
+                    select(func.count())
+                    .select_from(requests_table)
+                    .where(requests_table.c.confirmation_status == ConfirmationStatus.PENDING.value)
+                ).scalar_one()
+            )
             expenses = [
                 dict(r)
                 for r in conn.execute(
-                    select(simulated_expenses_table).order_by(
-                        simulated_expenses_table.c.created_at_utc.desc()
-                    )
+                    select(simulated_expenses_table)
+                    .order_by(simulated_expenses_table.c.created_at_utc.desc())
+                    .limit(bounded_limit)
                 )
                 .mappings()
                 .all()
@@ -1108,9 +1168,9 @@ class SimulatedStore:
             events = [
                 dict(r)
                 for r in conn.execute(
-                    select(simulated_events_table).order_by(
-                        simulated_events_table.c.created_at_utc.desc()
-                    )
+                    select(simulated_events_table)
+                    .order_by(simulated_events_table.c.created_at_utc.desc())
+                    .limit(bounded_limit)
                 )
                 .mappings()
                 .all()
@@ -1120,6 +1180,7 @@ class SimulatedStore:
                     select(requests_table)
                     .where(requests_table.c.confirmation_status == ConfirmationStatus.PENDING.value)
                     .order_by(requests_table.c.created_at_utc.desc())
+                    .limit(bounded_limit)
                 )
                 .mappings()
                 .all()
@@ -1140,10 +1201,7 @@ class SimulatedStore:
                     item["expires_at_utc"] = item["expires_at_utc"].isoformat()
                 pending.append(item)
 
-            audit_count = int(
-                conn.execute(select(func.count()).select_from(audit_events_table)).scalar_one()
-            )
-            audit_chain_intact, _ = self._verify_audit_chain_in_conn(conn)
+            audit_chain_intact, audit_count = self._verify_audit_chain_in_conn(conn)
 
         return {
             "schema_version": SCHEMA_VERSION,
@@ -1152,9 +1210,9 @@ class SimulatedStore:
             "events": events,
             "pending_confirmations": pending,
             "counts": {
-                "expenses": len(expenses),
-                "events": len(events),
-                "pending_confirmations": len(pending),
+                "expenses": expenses_total,
+                "events": events_total,
+                "pending_confirmations": pending_total,
                 "audit_events": audit_count,
             },
         }

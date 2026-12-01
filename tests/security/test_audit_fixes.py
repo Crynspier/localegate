@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -26,12 +26,13 @@ from locale_gate.contracts.enums import (
     RoleBindingStatus,
 )
 from locale_gate.contracts.models import (
+    EvidenceQuote,
     TrustedRequestContext,
     UntrustedJSONBoundsError,
     parse_strict_untrusted_json,
     validate_untrusted_json_value,
 )
-from locale_gate.evidence.resolver import scan_unicode_threats
+from locale_gate.evidence.resolver import resolve_evidence_quote, scan_unicode_threats
 from locale_gate.evidence.role_binding import (
     verify_amount_role_binding,
     verify_temporal_role_binding,
@@ -448,3 +449,154 @@ class TestGGUFMetricsAndRunnerFixes:
         )
         assert res["run_id"] == "safe_smoke_run"
         assert run_meta["model_sha256"] in (None, "skipped")
+
+    def test_policy_profile_enforces_confirmation_even_when_context_false(self) -> None:
+        store = SimulatedStore(db_url="sqlite:///:memory:")
+        gate = LocaleGatePipeline(store=store)
+        proposal = {
+            "contract_version": "1.0",
+            "decision": "propose",
+            "tool_name": "submit_expense",
+            "fields": {
+                "amount": {"evidence": {"quote": "50,00 €"}},
+                "expense_date": {"evidence": {"quote": "03.11.2026."}},
+            },
+        }
+        # Default research_simulation_v1 mandates confirmation even if caller passes require_confirmation=False
+        ctx_enforced = TrustedRequestContext(
+            request_id="req_pol_enforce",
+            text="Evidentiraj trošak od 50,00 € od 03.11.2026.",
+            locale="hr-HR",
+            timezone="Europe/Zagreb",
+            reference_datetime=REF_DT,
+            require_confirmation=False,
+        )
+        res_enforced = gate.evaluate_raw_json(ctx_enforced, proposal)
+        assert res_enforced.status == GateDecisionStatus.AWAITING_CONFIRMATION
+        assert res_enforced.confirmation_token is not None
+
+        # Explicit opt-in auto_execute_simulation_v1 allows immediate simulated execution
+        ctx_auto = TrustedRequestContext(
+            request_id="req_pol_auto",
+            text="Evidentiraj trošak od 50,00 € od 03.11.2026.",
+            locale="hr-HR",
+            timezone="Europe/Zagreb",
+            reference_datetime=REF_DT,
+            policy_profile="auto_execute_simulation_v1",
+            require_confirmation=False,
+        )
+        res_auto = gate.evaluate_raw_json(ctx_auto, proposal)
+        assert res_auto.status == GateDecisionStatus.EXECUTED
+        assert res_auto.simulated_effect is not None
+
+    def test_expired_confirmation_updates_gate_result_clears_token_and_audits(self) -> None:
+        store = SimulatedStore(db_url="sqlite:///:memory:", confirmation_ttl_seconds=60)
+        gate = LocaleGatePipeline(store=store)
+        ctx = TrustedRequestContext(
+            request_id="req_exp_full",
+            text="Evidentiraj trošak od 75,00 € od 03.11.2026.",
+            locale="hr-HR",
+            timezone="Europe/Zagreb",
+            reference_datetime=REF_DT,
+        )
+        res = gate.evaluate_raw_json(
+            ctx,
+            {
+                "contract_version": "1.0",
+                "decision": "propose",
+                "tool_name": "submit_expense",
+                "fields": {
+                    "amount": {"evidence": {"quote": "75,00 €"}},
+                    "expense_date": {"evidence": {"quote": "03.11.2026."}},
+                },
+            },
+        )
+        assert res.status == GateDecisionStatus.AWAITING_CONFIRMATION
+        assert res.confirmation_token is not None
+
+        future_time = datetime.now(UTC) + timedelta(seconds=120)
+        with pytest.raises(ValueError, match="CONFIRMATION_INVALID_OR_EXPIRED"):
+            store.confirm_and_execute(
+                res.request_id,
+                expected_action_digest=res.action_digest,
+                confirmation_token=res.confirmation_token,
+                now_utc=future_time,
+            )
+
+        rec = store.get_request_by_id_or_proposal(res.request_id)
+        assert rec is not None
+        assert rec["status"] == GateDecisionStatus.BLOCKED.value
+        assert rec["confirmation_status"] == "expired"
+        assert rec["confirmation_token_sha256"] is None
+        assert rec["gate_result"].status == GateDecisionStatus.BLOCKED
+        assert rec["gate_result"].confirmation_status.value == "expired"
+        intact, ev_count = store.verify_audit_chain()
+        assert intact is True
+        assert ev_count == 2  # GATE_DECISION + CONFIRMATION_EXPIRED
+
+    def test_schema_info_migration_and_bounded_simulated_state(self, tmp_path: Path) -> None:
+        db_url = f"sqlite:///{(tmp_path / 'migrate.db').as_posix()}"
+        store = SimulatedStore(db_url=db_url)
+        with store.engine.begin() as conn:
+            conn.execute(text("UPDATE schema_info SET version = '1.0.0'"))
+        store.engine.dispose()
+
+        # Reopening migrates schema_info to SCHEMA_VERSION (1.1.0)
+        reopened = SimulatedStore(db_url=db_url)
+        with reopened.engine.begin() as conn:
+            ver = str(conn.execute(text("SELECT version FROM schema_info")).scalar_one())
+        assert ver == "1.1.0"
+
+        gate = LocaleGatePipeline(store=reopened)
+        for i in range(4):
+            ctx = TrustedRequestContext(
+                request_id=f"req_bound_{i}",
+                text=f"Evidentiraj trošak od {10 + i},00 € od 03.11.2026.",
+                locale="hr-HR",
+                timezone="Europe/Zagreb",
+                reference_datetime=REF_DT,
+            )
+            gate.evaluate_raw_json(
+                ctx,
+                {
+                    "contract_version": "1.0",
+                    "decision": "propose",
+                    "tool_name": "submit_expense",
+                    "fields": {
+                        "amount": {"evidence": {"quote": f"{10 + i},00 €"}},
+                        "expense_date": {"evidence": {"quote": "03.11.2026."}},
+                    },
+                },
+            )
+        bounded = reopened.get_simulated_state(limit=2)
+        assert len(bounded["pending_confirmations"]) == 2
+        assert bounded["counts"]["pending_confirmations"] == 4
+        assert bounded["audit_chain_intact"] is True
+        reopened.engine.dispose()
+
+    def test_role_binding_narrows_and_digit_and_accurate_temporal_candidate_count(self) -> None:
+        # Non-money "and 2 receipts" must NOT false-positive as FIELD_ROLE_AMBIGUOUS
+        src_ok = "Budget limit is $500.00; submit expense of $45.00 on 11/03/2026 and 2 receipts."
+        ev_ok = resolve_evidence_quote(src_ok, EvidenceQuote(quote="$45.00")).resolved
+        assert ev_ok is not None
+        out_ok = verify_amount_role_binding(src_ok, ev_ok)
+        assert out_ok.role_status == RoleBindingStatus.VERIFIED
+
+        # Direct money-to-money disjunction/conjunction MUST still flag AMBIGUOUS
+        src_amb = "Evidentiraj trošak od 45,00 € i 95,00 € od 03.11.2026."
+        ev_amb = resolve_evidence_quote(src_amb, EvidenceQuote(quote="45,00 €")).resolved
+        assert ev_amb is not None
+        out_amb = verify_amount_role_binding(src_amb, ev_amb)
+        assert out_amb.role_status == RoleBindingStatus.AMBIGUOUS
+        assert out_amb.reason_code == ReasonCode.FIELD_ROLE_AMBIGUOUS
+
+        # Temporal role binding reports accurate candidate_count matching competing_candidates
+        src_temp = "Sastanak od 03.11.2026. u 09:00 do 03.11.2026. u 10:30."
+        ev_end = resolve_evidence_quote(
+            src_temp, EvidenceQuote(quote="03.11.2026. u 10:30")
+        ).resolved
+        assert ev_end is not None
+        out_temp = verify_temporal_role_binding(src_temp, "start_datetime", ev_end)
+        assert out_temp.role_status == RoleBindingStatus.MISMATCH
+        assert out_temp.candidate_count == len(out_temp.competing_candidates)
+        assert out_temp.candidate_count == 2

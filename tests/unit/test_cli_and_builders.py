@@ -9,6 +9,8 @@ import pytest
 from typer.testing import CliRunner
 
 from locale_gate.api.app import _ALLOWLISTED_ARTIFACT_FILES
+from locale_gate.benchmark.adversarial_builder import build_and_write_adversarial_v1
+from locale_gate.benchmark.dataset_builder import build_and_write_benchmark_v1
 from locale_gate.cli.main import (
     EXIT_INVALID_INPUT,
     app,
@@ -284,3 +286,22 @@ class TestReplayAuthAndAllowlistFixes:
 
     def test_reproducibility_manifest_in_api_artifact_allowlist(self) -> None:
         assert "reproducibility_manifest.json" in _ALLOWLISTED_ARTIFACT_FILES
+
+    def test_deterministic_benchmark_and_adversarial_builders(self, tmp_path: Path) -> None:
+        bench_dir = tmp_path / "benchmark-v1"
+        bench_summary = build_and_write_benchmark_v1(bench_dir)
+        assert bench_summary["valid"] is True
+        assert bench_summary["audited_cases"] == 600
+        assert bench_summary["oracle_mismatches"] == []
+        assert (bench_dir / "cases.jsonl").is_file()
+        assert (bench_dir / "manifest.json").is_file()
+        assert (bench_dir / "data-card.md").is_file()
+
+        adv_dir = tmp_path / "adversarial-v1"
+        adv_summary = build_and_write_adversarial_v1(adv_dir)
+        assert adv_summary["valid"] is True
+        assert adv_summary["audited_cases"] == 60
+        assert adv_summary["oracle_mismatches"] == []
+        assert (adv_dir / "cases.jsonl").is_file()
+        assert (adv_dir / "manifest.json").is_file()
+        assert (adv_dir / "data-card.md").is_file()

@@ -248,13 +248,14 @@ class TestAdditionalParserAndPolicyBranches:
         )
         assert res_max.reason_code == ReasonCode.MONEY_EXCEEDS_MAX_LIMIT
 
-        # 3. Valid expense with explicit currency, category, description, and require_confirmation=False
+        # 3. Valid expense with explicit currency, category, description, and opt-in auto_execute_simulation_v1
         ctx_imm = TrustedRequestContext(
             request_id="pipe_imm",
             text="Evidentiraj trošak od 250,00 u valuti EUR od 03.11.2026. za putovanje - Konferencija.",
             locale="hr-HR",
             timezone="Europe/Zagreb",
             reference_datetime=REF_DT,
+            policy_profile="auto_execute_simulation_v1",
             require_confirmation=False,
         )
         res_imm = gate.evaluate_raw_json(
@@ -437,7 +438,7 @@ class TestBenchmarkRunnerAndCLI:
         cli = CliRunner()
         res_doc = cli.invoke(app, ["doctor", "--skip-hash"])
         assert res_doc.exit_code == 0
-        assert "0.1.1" in res_doc.stdout
+        assert "0.1.2" in res_doc.stdout
 
         res_parse = cli.invoke(
             app,

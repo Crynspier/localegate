@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,15 @@ _ALLOWED_ORIGINS = (
     "http://127.0.0.1:8765",
     "http://localhost:8765",
 )
+
+
+def _build_allowed_origins(app_port: int) -> tuple[str, ...]:
+    origins = list(_ALLOWED_ORIGINS)
+    for host in ("127.0.0.1", "localhost"):
+        candidate = f"http://{host}:{app_port}"
+        if candidate not in origins:
+            origins.append(candidate)
+    return tuple(origins)
 
 
 def _is_allowed_host_header(host_header: str | None) -> bool:
@@ -168,10 +178,13 @@ def create_app(
         description="Loopback-only deterministic execution guard API for locale-sensitive tool calls.",
     )
 
+    allowed_origins = _build_allowed_origins(cfg.app.port)
+    eval_run_lock = threading.Lock()
+
     # Strict local-only CORS
     api.add_middleware(
         CORSMiddleware,
-        allow_origins=list(_ALLOWED_ORIGINS),
+        allow_origins=list(allowed_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Accept"],
@@ -190,7 +203,7 @@ def create_app(
         # 2. Cross-Origin POST defense
         if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
             origin_hdr = request.headers.get("origin")
-            if origin_hdr is not None and origin_hdr not in _ALLOWED_ORIGINS:
+            if origin_hdr is not None and origin_hdr not in allowed_origins:
                 return JSONResponse(
                     status_code=403,
                     content={
@@ -348,8 +361,8 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @api.get("/api/v1/simulated-state")
-    def get_simulated_state_endpoint() -> dict[str, Any]:
-        return sim_store.get_simulated_state()
+    def get_simulated_state_endpoint(limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+        return sim_store.get_simulated_state(limit=limit)
 
     @api.get("/api/v1/audit/verify")
     def verify_audit_chain_endpoint() -> dict[str, Any]:
@@ -383,20 +396,27 @@ def create_app(
         if not cases_file.is_file():
             raise HTTPException(status_code=404, detail=f"Dataset {cases_file} not found.")
 
-        spec = resolve_known_model_spec(payload.model) if payload.model != "oracle-only" else None
-        eval_adapter: ModelAdapter | None
-        owns_eval_adapter = False
-        if payload.model == "oracle-only":
-            eval_adapter = None
-        elif spec is not None and isinstance(model_adapter, OpenAICompatibleLocalAdapter):
-            eval_model_cfg = cfg.model.model_copy(update={"path_alias": spec.path_alias})
-            eval_adapter = OpenAICompatibleLocalAdapter(
-                eval_model_cfg, prompts_dir=Path(cfg.app.prompts_dir)
+        if not eval_run_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="An evaluation run is already in progress. Wait for it to finish before starting another.",
             )
-            owns_eval_adapter = True
-        else:
-            eval_adapter = model_adapter
+
+        spec = resolve_known_model_spec(payload.model) if payload.model != "oracle-only" else None
+        eval_adapter: ModelAdapter | None = None
+        owns_eval_adapter = False
         try:
+            if payload.model == "oracle-only":
+                eval_adapter = None
+            elif spec is not None and isinstance(model_adapter, OpenAICompatibleLocalAdapter):
+                eval_model_cfg = cfg.model.model_copy(update={"path_alias": spec.path_alias})
+                eval_adapter = OpenAICompatibleLocalAdapter(
+                    eval_model_cfg, prompts_dir=Path(cfg.app.prompts_dir)
+                )
+                owns_eval_adapter = True
+            else:
+                eval_adapter = model_adapter
+
             runner = BenchmarkRunner(settings=cfg, adapter=eval_adapter, model_spec=spec)
             summary = runner.run_evaluation(
                 cases_path=cases_file,
@@ -408,6 +428,7 @@ def create_app(
         finally:
             if owns_eval_adapter and isinstance(eval_adapter, OpenAICompatibleLocalAdapter):
                 eval_adapter.close()
+            eval_run_lock.release()
 
     @api.get("/api/v1/evaluations")
     def list_evaluations_endpoint() -> dict[str, Any]:
@@ -492,7 +513,9 @@ def create_app(
     @api.get("/api/v1/dataset/cases")
     def list_dataset_cases_endpoint(
         locale: str | None = Query(None),
-        suite: str = Query("full"),
+        suite: Literal[
+            "smoke", "pilot", "test", "dev", "full", "adversarial", "adversarial-v2"
+        ] = Query("full"),
         decision: str | None = Query(None),
         limit: int = Query(100, ge=1, le=600),
         offset: int = Query(0, ge=0),

@@ -54,6 +54,15 @@ jobs:
       - name: Build Python sdist and wheel
         run: uv build
 
+      - name: Package and verify clean release archive in isolated temp directory
+        shell: bash
+        run: |
+          TMP_REL_DIR="$(mktemp -d)"
+          ARCHIVE_PATH="${TMP_REL_DIR}/localegate_ci_verify.zip"
+          uv run python scripts/package_evaluation_release.py --output "${ARCHIVE_PATH}"
+          uv run python scripts/verify_clean_release_archive.py --archive "${ARCHIVE_PATH}"
+          rm -rf "${TMP_REL_DIR}"
+
   web-dashboard:
     runs-on: ubuntu-latest
     defaults:

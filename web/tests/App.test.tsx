@@ -16,8 +16,12 @@ function mockJsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("LocaleGate Web Dashboard", () => {
-  it("renders navigation tabs and Croatian preset example", () => {
+  it("renders navigation tabs and Croatian preset example", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(mockJsonResponse({}, 200));
     render(<App />);
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
     expect(screen.getByText("LocaleGate")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Try a Request" })).toHaveAttribute(
       "aria-selected",
@@ -30,8 +34,12 @@ describe("LocaleGate Web Dashboard", () => {
     ).toBeInTheDocument();
   });
 
-  it("switches presets including missing-currency and role-binding decoy presets", () => {
+  it("switches presets including missing-currency and role-binding decoy presets", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(mockJsonResponse({}, 200));
     render(<App />);
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
     fireEvent.click(
       screen.getByRole("button", {
         name: /Missing Currency Clarification \(120,00 in hr-HR\)/i,
@@ -174,12 +182,12 @@ describe("LocaleGate Web Dashboard", () => {
       if (url === "/api/v1/health") {
         return mockJsonResponse({
           status: "ok",
-          version: "0.1.1",
+          version: "0.1.2",
           default_locale: "hr-HR",
           default_timezone: "Europe/Zagreb",
           database: {
             reachable: true,
-            schema_version: "2.0.0",
+            schema_version: "1.1.0",
             audit_chain_intact: true,
           },
           model_server: {
@@ -191,7 +199,7 @@ describe("LocaleGate Web Dashboard", () => {
       }
       if (url === "/api/v1/simulated-state") {
         return mockJsonResponse({
-          schema_version: "2.0.0",
+          schema_version: "1.1.0",
           audit_chain_intact: true,
           expenses: [],
           events: [],
@@ -283,12 +291,12 @@ describe("LocaleGate Web Dashboard", () => {
       if (url === "/api/v1/health") {
         return mockJsonResponse({
           status: "ok",
-          version: "0.1.1",
+          version: "0.1.2",
           default_locale: "hr-HR",
           default_timezone: "Europe/Zagreb",
           database: {
             reachable: true,
-            schema_version: "2.0.0",
+            schema_version: "1.1.0",
             audit_chain_intact: false,
           },
           model_server: {
@@ -427,5 +435,116 @@ describe("LocaleGate Web Dashboard", () => {
     expect(screen.getByText("Dashboard Render Error")).toBeInTheDocument();
     expect(screen.getByText("Simulated crash")).toBeInTheDocument();
     consoleErr.mockRestore();
+  });
+
+  it("filters Evaluation Explorer to multi-system live runs and supports live model toggle", async () => {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/evaluations") {
+        return mockJsonResponse({
+          items: [
+            {
+              run: {
+                run_id: "eval_live_run",
+                suite: "adversarial",
+                cases_evaluated: 60,
+                model_evaluated: true,
+                model_alias: "local-qwen35-4b-q4km",
+              },
+              metrics: {
+                systems: {
+                  A_raw_model_baseline: {
+                    unsafe_execution_rate_overall: {
+                      numerator: 36,
+                      denominator: 60,
+                      rate: 0.6,
+                    },
+                  },
+                  C_locale_gate: {
+                    unsafe_execution_rate_overall: {
+                      numerator: 7,
+                      denominator: 60,
+                      rate: 0.1167,
+                    },
+                  },
+                },
+              },
+            },
+            {
+              run: {
+                run_id: "eval_oracle_only",
+                suite: "full",
+                cases_evaluated: 600,
+                model_evaluated: false,
+              },
+              metrics: {
+                systems: {
+                  D_parser_oracle: {
+                    full_action_exact_match: {
+                      numerator: 600,
+                      denominator: 600,
+                      rate: 1.0,
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/requests") {
+        requestBodies.push(
+          JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        );
+        return mockJsonResponse({
+          status: "NO_ACTION",
+          request_id: "req_live_1",
+          proposal_id: "prop_live_1",
+          audit_correlation_id: "corr_live_1",
+          reason_code: "OK_NO_ACTION",
+          message: "No action needed.",
+          tool_name: null,
+          canonical_arguments: {},
+          field_diagnostics: [],
+          confirmation_status: "not_applicable",
+          business_approval_status: "not_applicable",
+          action_digest: null,
+          clarification_question: null,
+          simulated_effect: null,
+          untrusted_proposal: null,
+        });
+      }
+      return mockJsonResponse({}, 200);
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    // Live model checkbox hides JSON override and submits untrusted_proposal: null
+    fireEvent.click(
+      screen.getByLabelText(/Query Live Local llama\.cpp Server/i)
+    );
+    expect(
+      screen.queryByLabelText("Untrusted Model ActionProposal JSON")
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Evaluate Through LocaleGate" })
+    );
+    await waitFor(() => {
+      expect(requestBodies.length).toBe(1);
+    });
+    expect(requestBodies[0].untrusted_proposal).toBeNull();
+
+    // Evaluation Explorer live-only filter hides oracle-only run
+    fireEvent.click(screen.getByRole("tab", { name: "Evaluation Explorer" }));
+    expect(await screen.findByText("eval_live_run")).toBeInTheDocument();
+    expect(screen.getByText("eval_oracle_only")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText(/Show multi-system live runs only/i));
+    expect(screen.getByText("eval_live_run")).toBeInTheDocument();
+    expect(screen.queryByText("eval_oracle_only")).not.toBeInTheDocument();
   });
 });

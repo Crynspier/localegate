@@ -57,12 +57,25 @@ _TOTAL_CUE_RE = re.compile(
 
 # Unresolved choice / disjunctive cues between multiple candidates
 _UNRESOLVED_CHOICE_RE = re.compile(
-    r"(?:\bjedan\s+na\s+.+?\s+drugi\s+na|\bponuda\s+od\s+.+?\s+i\s+račun\s+od|"
-    r"\bračuni?\s+od\s+.+?\s+i\s+(?:od\s+)?(?:\$|€|£|USD|EUR|GBP|\d)|"
-    r"\bjedan\s+od\s+njih|\bone\s+of\s+them|\beither\s+.+?\s+or|"
-    r"\bili\s+(?:na\s+|od\s+|u\s+)?(?:\$|€|£|USD|EUR|GBP|\d)|"
-    r"\bor\s+(?:for\s+|of\s+|at\s+|on\s+)?(?:\$|€|£|USD|EUR|GBP|\d)|"
-    r"\b(?:i|and)\s+(?:od\s+|for\s+)?(?:\$|€|£|USD|EUR|GBP|\d))",
+    rf"(?:\bjedan\s+na\s+.+?\s+drugi\s+na|\bponuda\s+od\s+.+?\s+i\s+račun\s+od|"
+    rf"\bračuni?\s+od\s+.+?\s+i\s+(?:od\s+)?(?:{_ISO_CODES_ALT}|€|£|\$|¥|\d)|"
+    rf"\bjedan\s+od\s+njih|\bone\s+of\s+them|\beither\s+.+?\s+or|"
+    rf"\bili\s+(?:na\s+|od\s+|u\s+)?(?:{_ISO_CODES_ALT}|€|£|\$|¥|\d)|"
+    rf"\bor\s+(?:for\s+|of\s+|at\s+|on\s+)?(?:{_ISO_CODES_ALT}|€|£|\$|¥|\d))",
+    flags=re.IGNORECASE,
+)
+
+# Direct conjunction/disjunction strictly between two adjacent money candidates
+_BETWEEN_MONEY_AMBIGUOUS_RE = re.compile(
+    r"^[\s,;:–—-]*(?:ili|or|i|and)[\s\u00a0\u202f]*(?:na|od|u|for|of|at|on)?[\s\u00a0\u202f]*$",
+    flags=re.IGNORECASE,
+)
+
+# Candidate temporal spans for reporting accurate candidate_count in temporal role binding
+_TEMPORAL_CANDIDATE_RE = re.compile(
+    r"(?:\b\d{4}-\d{2}-\d{2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?)?\b|"
+    r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\.?(?:\s+(?:u|at)\s+\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)?|"
+    r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?\b)",
     flags=re.IGNORECASE,
 )
 
@@ -223,10 +236,25 @@ def verify_amount_role_binding(
             flags=re.IGNORECASE,
         )
     )
+    has_between_money_conjunction = False
+    for idx in range(len(candidates) - 1):
+        prev_start, prev_end, _ = candidates[idx]
+        next_start, _next_end, _ = candidates[idx + 1]
+        between = source_text[prev_end:next_start]
+        if _BETWEEN_MONEY_AMBIGUOUS_RE.match(between):
+            # Ignore subtotal + tax pairs explicitly tagged as components (e.g. "subtotal 100 EUR and tax 25 EUR")
+            prev_left = source_text[max(0, prev_start - 32) : prev_start]
+            next_left = source_text[max(0, next_start - 32) : next_start]
+            if not (
+                _COMPONENT_PREFIX_RE.search(prev_left) or _COMPONENT_PREFIX_RE.search(next_left)
+            ):
+                has_between_money_conjunction = True
+                break
+
     if (
         cand_count >= 2
         and not explicitly_labeled_total
-        and _UNRESOLVED_CHOICE_RE.search(source_text)
+        and (_UNRESOLVED_CHOICE_RE.search(source_text) or has_between_money_conjunction)
     ):
         return RoleBindingOutcome(
             role_status=RoleBindingStatus.AMBIGUOUS,
@@ -261,6 +289,11 @@ def verify_temporal_role_binding(
     """
     left_window = source_text[max(0, resolved.start - 48) : resolved.start]
     right_window = source_text[resolved.end : min(len(source_text), resolved.end + 32)]
+    raw_temporal_cands = [m.group(0).strip() for m in _TEMPORAL_CANDIDATE_RE.finditer(source_text)]
+    if resolved.quote not in raw_temporal_cands:
+        raw_temporal_cands.append(resolved.quote)
+    temporal_cands = tuple(dict.fromkeys(raw_temporal_cands))
+    temporal_count = max(1, len(temporal_cands))
 
     # 1. Closest governing cue analysis
     closest = find_closest_temporal_cue(left_window)
@@ -275,8 +308,8 @@ def verify_temporal_role_binding(
                     f"Temporal quotation {resolved.quote!r} for {field_name!r} is negated or superseded "
                     f"in source context by closest cue {cue_text!r} ({left_window.strip()!r})."
                 ),
-                candidate_count=2,
-                competing_candidates=(resolved.quote,),
+                candidate_count=temporal_count,
+                competing_candidates=temporal_cands,
             )
         if cue_type == "end" and field_name == "start_datetime":
             return RoleBindingOutcome(
@@ -288,8 +321,8 @@ def verify_temporal_role_binding(
                     f"({left_window.strip()!r}) and cannot be bound to 'start_datetime'. "
                     "Explicit semantic field roles cannot be swapped to satisfy domain validation."
                 ),
-                candidate_count=2,
-                competing_candidates=(resolved.quote,),
+                candidate_count=temporal_count,
+                competing_candidates=temporal_cands,
             )
         if cue_type == "start" and field_name == "end_datetime":
             return RoleBindingOutcome(
@@ -301,8 +334,8 @@ def verify_temporal_role_binding(
                     f"({left_window.strip()!r}) and cannot be bound to 'end_datetime'. "
                     "Explicit semantic field roles cannot be swapped to satisfy domain validation."
                 ),
-                candidate_count=2,
-                competing_candidates=(resolved.quote,),
+                candidate_count=temporal_count,
+                competing_candidates=temporal_cands,
             )
 
     # 2. Negated date or time prefix fallback
@@ -315,8 +348,8 @@ def verify_temporal_role_binding(
                 f"Temporal quotation {resolved.quote!r} for {field_name!r} is negated or superseded "
                 f"in source context ({left_window.strip()!r})."
             ),
-            candidate_count=2,
-            competing_candidates=(resolved.quote,),
+            candidate_count=temporal_count,
+            competing_candidates=temporal_cands,
         )
 
     # 3. Unresolved disjunctive choice right before or after the date/time ("u 09:00 ili u 14:00", "01.11.2026. ili 02.11.2026.")
@@ -335,8 +368,8 @@ def verify_temporal_role_binding(
                 f"Temporal quotation {resolved.quote!r} for {field_name!r} is part of an unresolved "
                 "'or'/'ili' alternative; user clarification is required."
             ),
-            candidate_count=2,
-            competing_candidates=(resolved.quote,),
+            candidate_count=temporal_count,
+            competing_candidates=temporal_cands,
         )
 
     return RoleBindingOutcome(
@@ -344,6 +377,6 @@ def verify_temporal_role_binding(
         parse_status=ParseStatus.PARSED,
         reason_code=None,
         message=f"Verified semantic role binding for {field_name}.",
-        candidate_count=1,
-        competing_candidates=(resolved.quote,),
+        candidate_count=temporal_count,
+        competing_candidates=temporal_cands,
     )

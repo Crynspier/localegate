@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -379,7 +379,7 @@ GateResult = Annotated[
     Field(discriminator="status"),
 ]
 
-GateResultAdapter: TypeAdapter[GateResult] = TypeAdapter(GateResult)  # type: ignore[arg-type]
+GateResultAdapter: TypeAdapter[GateResult] = TypeAdapter(cast(Any, GateResult))
 
 
 def action_proposal_json_schema(allowed_tools: tuple[str, ...] | None = None) -> dict[str, Any]:

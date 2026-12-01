@@ -311,7 +311,39 @@ class TestFastAPIEndToEnd:
         assert bad_reset.status_code in {400, 422}
         ok_reset = client.post("/api/v1/reset", json={"confirm_reset": True})
         assert ok_reset.status_code == 200
-        assert client.get("/api/v1/simulated-state").json()["counts"]["expenses"] == 0
+        assert client.get("/api/v1/simulated-state?limit=1").json()["counts"]["expenses"] == 0
+
+        # 12. Invalid dataset suite query parameter returns HTTP 422
+        bad_suite = client.get("/api/v1/dataset/cases?suite=does_not_exist")
+        assert bad_suite.status_code == 422
+
+        # 13. Custom app port is dynamically included in loopback CORS/Origin allowlist
+        cfg_custom = Settings(
+            app=AppSettings(
+                port=9123,
+                db_url="sqlite:///:memory:",
+                artifacts_dir=str(tmp_path / "artifacts_custom"),
+                data_dir="data/benchmark-v1",
+            ),
+            model=ModelSettings(),
+        )
+        custom_client = TestClient(
+            create_app(
+                cfg_custom, store=SimulatedStore(db_url="sqlite:///:memory:"), adapter=mock_adapter
+            )
+        )
+        ok_origin = custom_client.post(
+            "/api/v1/reset",
+            json={"confirm_reset": True},
+            headers={"Origin": "http://127.0.0.1:9123"},
+        )
+        assert ok_origin.status_code == 200
+        bad_origin = custom_client.post(
+            "/api/v1/reset",
+            json={"confirm_reset": True},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert bad_origin.status_code == 403
 
     def test_dataset_validation_and_gguf_header_inspection(self, tmp_path: Path) -> None:
         cases_path = Path("data/benchmark-v1/cases.jsonl")

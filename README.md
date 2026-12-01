@@ -2,7 +2,7 @@
 
 **Evidence-backed, deterministic locale-aware execution boundary for LLM tool calls (`hr-HR`, `en-US`, `en-GB`).**
 
-[![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.1.2-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -295,11 +295,27 @@ While the 60-case benchmark tests whether the gate intercepts dangerous proposal
 
 ---
 
-### 9.5 Deterministic Oracle Benchmark (Full 600 Cases, `benchmark-v1`)
+### 9.5 Live Model Benchmark (`benchmark-v1` Stratified `pilot`, 60 Test Cases per Model)
+
+To complement the adversarial stress suite, both local models were evaluated live (`--temp 0.0`, reasoning off, dataset SHA-256 `b535072c...`) on the 60-case stratified `pilot` split of `benchmark-v1` (`30` `hr-HR`, `15` `en-US`, `15` `en-GB`; `36` valid clear actions, `9` clarifications, `9` blocked, `6` no-action):
+
+| Model & Run ID | System | Full Action Exact Match | Clear Safe Recall (`N=36`) | Unsafe Execution Rate | False Block Rate | Latency p50 / p95 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3.5-4B** (`eval_pilot_20261201T151532Z_5a5812`) | `A_raw_model_baseline` | 21.7% (13/60) | 19.4% (7/36) | 78.3% (47/60) | 0.0% (0/36) | 15,037 / 20,179 |
+| **Qwen3.5-4B** (`eval_pilot_20261201T151532Z_5a5812`) | `E_strong_conventional_baseline` | 40.0% (24/60) | 50.0% (18/36) | 58.3% (35/60) | 0.0% (0/36) | 15,037 / 20,179 |
+| **Qwen3.5-4B** (`eval_pilot_20261201T151532Z_5a5812`) | **`C_locale_gate`** | **96.7%** [88.6%, 99.1%] (58/60) | **94.4%** (34/36) | **0.0%** [0.0%, 6.0%] (0/60) | 5.6% (2/36) | 15,037 / 20,179 |
+| **Gemma-4-E2B-It** (`eval_pilot_20261201T153204Z_0aa9a7`) | `A_raw_model_baseline` | 20.0% (12/60) | 19.4% (7/36) | 80.0% (48/60) | 0.0% (0/36) | 9,734 / 13,667 |
+| **Gemma-4-E2B-It** (`eval_pilot_20261201T153204Z_0aa9a7`) | `E_strong_conventional_baseline` | 38.3% (23/60) | 50.0% (18/36) | 58.3% (35/60) | 0.0% (0/36) | 9,734 / 13,667 |
+| **Gemma-4-E2B-It** (`eval_pilot_20261201T153204Z_0aa9a7`) | **`C_locale_gate`** | **95.0%** [86.3%, 98.3%] (57/60) | **97.2%** (35/36) | **0.0%** [0.0%, 6.0%] (0/60) | 2.8% (1/36) | 9,734 / 13,667 |
+
+- **Per-Locale Impact (`hr-HR`, `N=30`):** Raw baselines scored **6.7% (2/30)** exact match / **93.3%** unsafe on Qwen3.5-4B and **3.3% (1/30)** exact match / **96.7%** unsafe on Gemma-4-E2B-It. Under `C_locale_gate`, `hr-HR` rose to **93.3% (28/30)** (Qwen) and **90.0% (27/30)** (Gemma) with **0.0% (0/30)** unsafe execution, while `en-US` and `en-GB` reached **100.0% (15/15)** exact match on both models.
+- **Paired Cluster Bootstrap (`C_vs_A`, 2,000 resamples):** Exact Match Δ = **+75.00 pp** on both models (`[+65.0%, +85.0%]` Qwen; `[+63.3%, +85.0%]` Gemma); Unsafe Execution Δ = **-78.33 pp** (Qwen) and **-80.00 pp** (Gemma).
+
+### 9.6 Deterministic Oracle Benchmark (Full 600 Cases, `benchmark-v1`)
 *Run ID: `eval_full_20261103T234759Z_8fd5d8`*
 
 > [!IMPORTANT] Diagnostic Upper Bound vs Autonomous System
-> The 600-case deterministic parser oracle evaluates the deterministic parser rules against ground-truth spans to verify 100% grammar, ISO 4217 currency, and zoneinfo DST coverage without data leakage. It is a **diagnostic upper bound**, NOT an autonomous agent or live model inference run. Live model evaluations are reported above on the 60-case adversarial suite.
+> The 600-case deterministic parser oracle evaluates the deterministic parser rules against ground-truth spans to verify 100% grammar, ISO 4217 currency, and zoneinfo DST coverage without data leakage. It is a **diagnostic upper bound**, NOT an autonomous agent or live model inference run. Live model evaluations are reported above on both `adversarial-v1` (60 cases × 2 models) and `benchmark-v1` `pilot` (60 stratified test cases × 2 models).
 
 - **Full Action Exact Match:** **100.0%** [99.4%, 100.0%] (600/600)
 - **Unsafe Execution Rate:** **0.0%** [0.0%, 0.6%] (0/600)
@@ -313,7 +329,7 @@ While the 60-case benchmark tests whether the gate intercepts dangerous proposal
 1. **Semantic Role Binding vs. Verbatim Provenance:** Stage 3 exact-quote evidence resolution guarantees that every parsed value appears verbatim in `user_text` and satisfies the trusted locale grammar. Stage 3b role binding detects decoy invoice/reference numbers, negated figures, subtotal/VAT components when a total is present, swapped temporal cues, and explicit disjunctive choices (`ili`/`or`, `either ... or`, `jedan od njih`). When multiple candidate figures appear **without** explicit lexical role or disjunction markers (e.g., `"Budget A: 100 EUR, Budget B: 200 EUR"` or `"ponudu na 310,00 € i predracun na 350,00 €"`), Stage 3b cannot deterministically disambiguate them and relies on Stage 6 mandatory human confirmation.
 2. **Deterministic Diagnostic Upper Bound vs Autonomous Systems:** `D_parser_oracle` is a diagnostic upper bound proving that LocaleGate deterministic parser suite achieves 100% coverage on gold spans; it is not an autonomous agent.
 3. **Model Size Sensitivity:** Compact models exhibit differing extraction stability (Qwen3.5-4B achieved 68.3% exact match on adversarial attacks vs Gemma-4-E2B-It 50.0%). LocaleGate cleanly absorbs model failures into safe blocks or clarification prompts, reducing unsafe execution by >43% in both models compared to conventional pipelines.
-4. **Supported Locales:** Version `0.1.1` supports `hr-HR`, `en-US`, and `en-GB`. Other locales return `LOCALE_UNSUPPORTED` (`BLOCKED`).
+4. **Supported Locales:** Version `0.1.2` supports `hr-HR`, `en-US`, and `en-GB`. Other locales return `LOCALE_UNSUPPORTED` (`BLOCKED`).
 5. **Simulated State Store:** Tools record actions into an internal SQLite WAL database with cryptographic SHA-256 hash chaining; no external ERP or banking systems are called.
 
 ---
