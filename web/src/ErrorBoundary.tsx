@@ -23,17 +23,23 @@ export class ErrorBoundary extends React.Component<
   override render(): React.ReactNode {
     if (this.state.hasError) {
       return (
-        <div className="app-shell">
-          <div className="card" role="alert" style={{ borderColor: "#ef4444" }}>
-            <h2>Dashboard Render Error</h2>
-            <p>{this.state.errorMessage}</p>
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() => this.setState({ hasError: false, errorMessage: "" })}
-            >
-              Reset View
-            </button>
+        <div className="app-shell" style={{ paddingTop: "1.5rem" }}>
+          <div className="panel" role="alert" style={{ borderColor: "var(--danger-border)" }}>
+            <div className="panel-header">
+              <h2>Dashboard Render Error</h2>
+            </div>
+            <div className="panel-body">
+              <p className="mono">{this.state.errorMessage}</p>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() =>
+                  this.setState({ hasError: false, errorMessage: "" })
+                }
+              >
+                Reset View
+              </button>
+            </div>
           </div>
         </div>
       );

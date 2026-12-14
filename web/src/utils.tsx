@@ -1,5 +1,9 @@
 import React from "react";
-import type { FieldDiagnostic, RateMetric } from "./contracts";
+import type {
+  FieldDiagnostic,
+  GateDecisionStatus,
+  RateMetric,
+} from "./contracts";
 
 export async function extractErrorMessage(resp: Response): Promise<string> {
   const fallback = `HTTP ${resp.status}`;
@@ -53,6 +57,59 @@ export function formatRateMetric(metric?: RateMetric | null): string {
     return `${pct}% (${metric.numerator}/${metric.denominator})`;
   }
   return `${pct}%`;
+}
+
+export function formatSignedPp(diff?: number | null): string {
+  if (typeof diff !== "number" || Number.isNaN(diff)) {
+    return "-";
+  }
+  const pp = diff * 100;
+  const sign = pp > 0 ? "+" : "";
+  return `${sign}${pp.toFixed(1)} pp`;
+}
+
+export function formatCanonicalValue(val: unknown): string {
+  if (val === null || val === undefined) {
+    return "-";
+  }
+  if (typeof val === "string") {
+    return val;
+  }
+  if (typeof val === "number" || typeof val === "boolean") {
+    return String(val);
+  }
+  return JSON.stringify(val);
+}
+
+export function getDecisionPostureLabel(status: GateDecisionStatus): string {
+  switch (status) {
+    case "EXECUTED":
+      return "COMMITTED_SIMULATED";
+    case "AWAITING_CONFIRMATION":
+      return "HOLD_REQUIRE_CONFIRM";
+    case "NEEDS_CLARIFICATION":
+      return "FAIL_CLOSED_CLARIFY";
+    case "BLOCKED":
+      return "FAIL_CLOSED_BLOCK";
+    case "NO_ACTION":
+      return "NO_TOOL_DISPATCH";
+    case "MODEL_ERROR":
+      return "FAIL_CLOSED_MODEL_ERR";
+  }
+}
+
+export function parseJsonl<T>(rawText: string): T[] {
+  const out: T[] = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed) as T);
+    } catch {
+      // Skip malformed line defensively
+    }
+  }
+  return out;
 }
 
 export function renderHighlightedText(

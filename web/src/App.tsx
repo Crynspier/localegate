@@ -7,6 +7,7 @@ import { StatusTab } from "./components/StatusTab";
 import { TryRequestTab } from "./components/TryRequestTab";
 import type {
   BenchmarkCaseItem,
+  EvaluatedRequestContext,
   EvaluationRunItem,
   GateResultResponse,
   HealthResponse,
@@ -48,8 +49,17 @@ export function App(): React.ReactElement {
   const [evaluatedText, setEvaluatedText] = useState<string>(
     PRESET_EXAMPLES[0].text
   );
+  const [evaluatedContext, setEvaluatedContext] =
+    useState<EvaluatedRequestContext>({
+      locale: PRESET_EXAMPLES[0].locale,
+      timezone: PRESET_EXAMPLES[0].timezone,
+      referenceDatetime: PRESET_EXAMPLES[0].referenceDatetime,
+    });
   const [evaluatedTextsById, setEvaluatedTextsById] = useState<
     Record<string, string>
+  >({});
+  const [evaluatedContextsById, setEvaluatedContextsById] = useState<
+    Record<string, EvaluatedRequestContext>
   >({});
   const [locale, setLocale] = useState<string>(PRESET_EXAMPLES[0].locale);
   const [timezone, setTimezone] = useState<string>(PRESET_EXAMPLES[0].timezone);
@@ -72,6 +82,8 @@ export function App(): React.ReactElement {
   const [datasetOffset, setDatasetOffset] = useState<number>(0);
   const [datasetLocaleFilter, setDatasetLocaleFilter] = useState<string>("");
   const [datasetSuiteFilter, setDatasetSuiteFilter] = useState<string>("full");
+  const [datasetDecisionFilter, setDatasetDecisionFilter] =
+    useState<string>("");
 
   const datasetAbortRef = useRef<AbortController | null>(null);
   const evalAbortRef = useRef<AbortController | null>(null);
@@ -142,6 +154,11 @@ export function App(): React.ReactElement {
     }
 
     const submittedText = text;
+    const submittedContext: EvaluatedRequestContext = {
+      locale,
+      timezone,
+      referenceDatetime,
+    };
     setIsSubmitting(true);
     try {
       const resp = await fetch("/api/v1/requests", {
@@ -163,10 +180,16 @@ export function App(): React.ReactElement {
       }
       const data = (await resp.json()) as GateResultResponse;
       setEvaluatedText(submittedText);
+      setEvaluatedContext(submittedContext);
       setEvaluatedTextsById((prev) => ({
         ...prev,
         [data.request_id]: submittedText,
         [data.proposal_id]: submittedText,
+      }));
+      setEvaluatedContextsById((prev) => ({
+        ...prev,
+        [data.request_id]: submittedContext,
+        [data.proposal_id]: submittedContext,
       }));
       setGateResult(data);
       if (data.confirmation_token) {
@@ -217,6 +240,12 @@ export function App(): React.ReactElement {
           evaluatedTextsById[updated.proposal_id] ??
           ""
       );
+      const savedCtx =
+        evaluatedContextsById[updated.request_id] ??
+        evaluatedContextsById[updated.proposal_id];
+      if (savedCtx) {
+        setEvaluatedContext(savedCtx);
+      }
       setGateResult(updated);
       setQueueTokens((prev) => {
         const next = { ...prev };
@@ -248,6 +277,12 @@ export function App(): React.ReactElement {
           evaluatedTextsById[updated.proposal_id] ??
           ""
       );
+      const savedCtx =
+        evaluatedContextsById[updated.request_id] ??
+        evaluatedContextsById[updated.proposal_id];
+      if (savedCtx) {
+        setEvaluatedContext(savedCtx);
+      }
       setGateResult(updated);
       setQueueTokens((prev) => {
         const next = { ...prev };
@@ -290,6 +325,7 @@ export function App(): React.ReactElement {
   async function loadDataset(
     locFilter: string,
     suiteFilter: string,
+    decisionFilter: string,
     offsetVal: number
   ): Promise<void> {
     datasetAbortRef.current?.abort();
@@ -303,6 +339,9 @@ export function App(): React.ReactElement {
       });
       if (locFilter) {
         params.set("locale", locFilter);
+      }
+      if (decisionFilter) {
+        params.set("decision", decisionFilter);
       }
       const resp = await fetch(`/api/v1/dataset/cases?${params.toString()}`, {
         signal: controller.signal,
@@ -332,10 +371,17 @@ export function App(): React.ReactElement {
   function activateTab(id: TabId): void {
     setActiveTab(id);
     if (id === "evaluations") void loadEvaluations();
-    if (id === "dataset")
-      void loadDataset(datasetLocaleFilter, datasetSuiteFilter, datasetOffset);
-    if (id === "status" || id === "confirmations")
+    if (id === "dataset") {
+      void loadDataset(
+        datasetLocaleFilter,
+        datasetSuiteFilter,
+        datasetDecisionFilter,
+        datasetOffset
+      );
+    }
+    if (id === "status" || id === "confirmations") {
       void refreshStatusAndState();
+    }
   }
 
   function handleTabKeyDown(e: React.KeyboardEvent, idx: number): void {
@@ -372,16 +418,62 @@ export function App(): React.ReactElement {
         ? health.database.audit_chain_intact
         : null;
 
+  const pendingCount = simState?.counts?.pending_confirmations ?? 0;
+
   return (
     <div className="app-shell">
       <header className="app-header">
-        <div>
-          <h1 className="brand-title">LocaleGate</h1>
-          <p className="brand-subtitle">
-            Deterministic Locale &amp; Evidence Verification Gate for Local LLM
-            Tool Calling
-          </p>
+        <div className="header-top">
+          <div className="brand-group">
+            <h1 className="brand-title">LocaleGate</h1>
+            <p className="brand-subtitle">
+              Deterministic Locale &amp; Evidence Verification Console
+            </p>
+          </div>
+          <div className="telemetry-strip" aria-label="Runtime telemetry">
+            <span className="telemetry-item">
+              <span
+                className={`telemetry-dot ${health ? "telemetry-dot-ok" : "telemetry-dot-neutral"}`}
+              />
+              api:{health ? `ok${health.version ? ` v${health.version}` : ""}` : "offline"}
+            </span>
+            <span className="telemetry-item">
+              <span
+                className={`telemetry-dot ${
+                  health?.model_server?.reachable === true
+                    ? "telemetry-dot-ok"
+                    : health?.model_server?.reachable === false
+                      ? "telemetry-dot-warn"
+                      : "telemetry-dot-neutral"
+                }`}
+              />
+              llm:
+              {health?.model_server?.reachable === true
+                ? health.model_server.model_alias ?? "online"
+                : health?.model_server?.reachable === false
+                  ? "offline"
+                  : "unknown"}
+            </span>
+            <span className="telemetry-item">
+              <span
+                className={`telemetry-dot ${
+                  auditChainState === true
+                    ? "telemetry-dot-ok"
+                    : auditChainState === false
+                      ? "telemetry-dot-danger"
+                      : "telemetry-dot-neutral"
+                }`}
+              />
+              audit:
+              {auditChainState === true
+                ? "intact"
+                : auditChainState === false
+                  ? "compromised"
+                  : "unknown"}
+            </span>
+          </div>
         </div>
+
         <nav className="nav-tabs" role="tablist" aria-label="Main Navigation">
           {TABS.map(([id, label], idx) => (
             <button
@@ -397,13 +489,18 @@ export function App(): React.ReactElement {
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
             >
               {label}
+              {id === "confirmations" && pendingCount > 0 ? (
+                <span className="nav-tab-count" aria-hidden="true">
+                  {pendingCount}
+                </span>
+              ) : null}
             </button>
           ))}
         </nav>
       </header>
 
       {errorBanner && (
-        <div className="card alert-banner" role="alert">
+        <div className="alert-banner" role="alert">
           <div>
             <strong>Error:</strong> {errorBanner}
           </div>
@@ -451,6 +548,7 @@ export function App(): React.ReactElement {
         <DecisionTraceTab
           gateResult={gateResult}
           evaluatedText={evaluatedText}
+          evaluatedContext={evaluatedContext}
           copiedTokenId={copiedTokenId}
           busyRequestId={busyRequestId}
           onCopyToken={(id, tok) => void handleCopyToken(id, tok)}
@@ -482,21 +580,38 @@ export function App(): React.ReactElement {
           datasetPageSize={DATASET_PAGE_SIZE}
           datasetLocaleFilter={datasetLocaleFilter}
           datasetSuiteFilter={datasetSuiteFilter}
+          datasetDecisionFilter={datasetDecisionFilter}
           onSuiteChange={(suite) => {
             setDatasetSuiteFilter(suite);
             setDatasetOffset(0);
-            void loadDataset(datasetLocaleFilter, suite, 0);
+            void loadDataset(
+              datasetLocaleFilter,
+              suite,
+              datasetDecisionFilter,
+              0
+            );
           }}
           onLocaleChange={(loc) => {
             setDatasetLocaleFilter(loc);
             setDatasetOffset(0);
-            void loadDataset(loc, datasetSuiteFilter, 0);
+            void loadDataset(
+              loc,
+              datasetSuiteFilter,
+              datasetDecisionFilter,
+              0
+            );
+          }}
+          onDecisionChange={(dec) => {
+            setDatasetDecisionFilter(dec);
+            setDatasetOffset(0);
+            void loadDataset(datasetLocaleFilter, datasetSuiteFilter, dec, 0);
           }}
           onPageChange={(nextOffset) => {
             setDatasetOffset(nextOffset);
             void loadDataset(
               datasetLocaleFilter,
               datasetSuiteFilter,
+              datasetDecisionFilter,
               nextOffset
             );
           }}

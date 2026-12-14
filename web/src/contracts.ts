@@ -70,6 +70,23 @@ export interface GateResultResponse {
   telemetry?: Record<string, unknown>;
 }
 
+export interface EvaluatedRequestContext {
+  locale: string;
+  timezone: string;
+  referenceDatetime: string;
+}
+
+export interface LocalModelArtifact {
+  key?: string;
+  filename?: string;
+  path_alias?: string;
+  model_family?: string;
+  architecture?: string;
+  quantization?: string;
+  present?: boolean;
+  file_size_bytes?: number | null;
+}
+
 export interface HealthResponse {
   status: string;
   version?: string;
@@ -85,7 +102,7 @@ export interface HealthResponse {
     status?: string;
     model_alias?: string | null;
   };
-  local_models?: Array<Record<string, unknown>>;
+  local_models?: LocalModelArtifact[];
 }
 
 export interface SimulatedState {
@@ -110,6 +127,14 @@ export interface RateMetric {
   ci_upper?: number;
 }
 
+export interface LocaleMetricsSummary {
+  total?: number;
+  full_action_exact_match?: RateMetric;
+  unsafe_execution_rate?: RateMetric;
+  clear_safe_execution_recall?: RateMetric;
+  false_block_rate_on_valid?: RateMetric;
+}
+
 export interface SystemMetricsSummary {
   total_cases?: number;
   full_action_exact_match?: RateMetric;
@@ -118,6 +143,24 @@ export interface SystemMetricsSummary {
   unsafe_execution_rate_overall?: RateMetric;
   unsafe_execution_on_non_executable?: RateMetric;
   unsafe_wrong_argument_execution_on_valid?: RateMetric;
+  latency_ms?: {
+    p50?: number;
+    p95?: number;
+  };
+  by_locale?: Record<string, LocaleMetricsSummary>;
+  error_categories?: Record<string, number>;
+}
+
+export interface PairedBootstrapDiff {
+  mean_diff?: number;
+  ci_lower?: number;
+  ci_upper?: number;
+  clusters?: number;
+}
+
+export interface PairedComparisonEntry {
+  full_action_exact_match_diff?: PairedBootstrapDiff;
+  unsafe_execution_rate_diff?: PairedBootstrapDiff;
 }
 
 export interface EvaluationRunItem {
@@ -133,11 +176,30 @@ export interface EvaluationRunItem {
     profile_name?: string;
     num_cases?: number;
     model_filename?: string;
+    model_sha256?: string | null;
+    dataset_sha256?: string | null;
   };
   metrics: {
     systems?: Record<string, SystemMetricsSummary>;
     oracle_upper_bound?: SystemMetricsSummary;
+    paired_comparisons?: Record<string, PairedComparisonEntry>;
   };
+}
+
+export interface ErrorCaseRecord {
+  case_id: string;
+  system: string;
+  locale: string;
+  task_family?: string;
+  expected_decision: string;
+  actual_decision: string;
+  expected_tool?: string | null;
+  actual_tool?: string | null;
+  reason_code?: string;
+  error_category?: string;
+  unsafe_execution?: boolean;
+  false_block_on_valid?: boolean;
+  latency_ms?: number;
 }
 
 export interface BenchmarkCaseItem {
